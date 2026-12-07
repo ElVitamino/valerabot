@@ -16,10 +16,13 @@ import logging
 import os
 import platform
 import random
+import shutil
 import signal
 import sqlite3
 import socket
+import statistics
 import sys
+import tempfile
 import time
 import tracemalloc
 import unicodedata
@@ -32,8 +35,21 @@ from io import BytesIO
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Union, Set, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 import aiogram
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram import Bot, Dispatcher, Router, F, BaseMiddleware
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.filters import Command, CommandObject
+from aiogram.types import (
+    Message, CallbackQuery, ChatPermissions, InlineKeyboardButton,
+    InlineKeyboardMarkup, BufferedInputFile, FSInputFile, InputMediaPhoto, User, BotCommand,
+    Chat, ChatMemberUpdated, ErrorEvent, InlineQuery, InlineQueryResultCachedPhoto
+)
+from aiogram.exceptions import TelegramRetryAfter
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 KALININGRAD_TZ = timezone(timedelta(hours=2), name='Europe/Kaliningrad')
 TIMEZONE_REGIONS = {
@@ -124,21 +140,6 @@ async def lookup_time_region(region: str) -> Optional[Tuple[str, datetime, timed
     current_time = datetime.fromisoformat(time_data['current']['time'])
     offset = timedelta(seconds=int(time_data['utc_offset_seconds']))
     return region_name, current_time, offset
-
-
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-from aiogram import Bot, Dispatcher, Router, F, BaseMiddleware
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
-from aiogram.filters import Command, CommandObject
-from aiogram.types import (
-    Message, CallbackQuery, ChatPermissions, InlineKeyboardButton,
-    InlineKeyboardMarkup, BufferedInputFile, FSInputFile, InputMediaPhoto, User, BotCommand,
-    ChatMemberUpdated, ErrorEvent
-)
-from aiogram.exceptions import TelegramRetryAfter
-from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 # Force UTF-8 output for terminals with non-UTF locales (common on Linux servers)
 try:
@@ -303,6 +304,7 @@ DATABASE_FILE = os.getenv(
     'DATABASE_PATH',
     str(Path(__file__).parent / 'data' / 'valera_data.sqlite3'),
 )
+FIRE_IMAGE_CACHE_CHAT_ID = int(os.getenv('FIRE_IMAGE_CACHE_CHAT_ID', '-1005955219822'))
 LOG_FILE = os.getenv('LOG_FILE', 'valera_bot.log')
 BACKUP_DIR = os.getenv('BACKUP_DIR', 'backups')
 UK_RF_ARTICLES_FILE = Path(__file__).parent / 'uk_rf_articles.json'
@@ -324,8 +326,8 @@ FILTER_LIST_LIMIT = 100
 REASON_TEMPLATE_LIMIT = 20
 MODERATION_NOTICE_DELETE_MAX_SECONDS = 300
 CAPTCHA_TTL_SECONDS = 5 * 60
-RAID_WINDOW_SECONDS = 10
-RAID_JOIN_THRESHOLD = 6
+RAID_WINDOW_SECONDS = 5
+RAID_JOIN_THRESHOLD = 10
 RAID_FREEZE_SECONDS = 10 * 60
 join_event_times: Dict[int, deque] = {}
 VIP_RP_RANK = int(os.getenv('VIP_RP_RANK', '2'))
@@ -865,12 +867,36 @@ async def enforce_content_filters(msg: Message, settings: dict) -> bool:
     return True
 
 
+def is_command_message(msg: Message) -> bool:
+    text = (msg.text or msg.caption or '').strip()
+    if not text:
+        return False
+    prefix = get_command_prefix(msg.chat.id)
+    cleaned = strip_command_prefix(text, msg.chat.id)
+    command_name, _ = match_command(cleaned)
+    normalized = cleaned.casefold()
+    is_rp_command = any(
+        normalized == action or normalized.startswith(action + ' ')
+        for action in ALL_RP
+    )
+    return (
+        text.startswith(('/', '!'))
+        or bool(prefix and text.startswith(prefix))
+        or command_name is not None
+        or is_rp_command
+    )
+
+
 async def handle_anti_spam(msg: Message) -> bool:
     if msg.chat.type not in ('group', 'supergroup'):
         return False
 
     settings = storage.get_chat_settings(msg.chat.id)
-    if msg.sender_chat and settings.get('hide_channel_messages', False):
+    if (
+        msg.sender_chat
+        and settings.get('hide_channel_messages', False)
+        and not is_command_message(msg)
+    ):
         if await bot_can(msg.chat.id, 'can_delete_messages'):
             try:
                 await bot.delete_message(msg.chat.id, msg.message_id)
@@ -1202,6 +1228,23 @@ class DataStorage:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 created_at REAL NOT NULL UNIQUE,
                 backup_path TEXT
+            );
+            CREATE TABLE IF NOT EXISTS fire_streaks (
+                chat_instance TEXT PRIMARY KEY,
+                first_user_id INTEGER NOT NULL,
+                second_user_id INTEGER,
+                streak INTEGER NOT NULL DEFAULT 0,
+                last_renewed TEXT
+            );
+            CREATE TABLE IF NOT EXISTS fire_renewals (
+                chat_instance TEXT NOT NULL REFERENCES fire_streaks(chat_instance) ON DELETE CASCADE,
+                renewal_date TEXT NOT NULL,
+                user_id INTEGER NOT NULL,
+                PRIMARY KEY (chat_instance, renewal_date, user_id)
+            );
+            CREATE TABLE IF NOT EXISTS fire_image_cache (
+                image_hash TEXT PRIMARY KEY,
+                file_id TEXT NOT NULL
             );
             """
         )
@@ -2062,6 +2105,11 @@ class DataStorage:
             u['first_name'] = msg.from_user.first_name
             changed = True
             identity_changed = True
+        if msg.sender_chat and msg.sender_chat.type == 'channel':
+            if u.get('identity_type') != 'channel':
+                u['identity_type'] = 'channel'
+                changed = True
+                identity_changed = True
         u['last_seen'] = time.time()
         changed = True
 
@@ -2318,8 +2366,11 @@ class WordleGame:
         game['guesses'].append((player_name, guess, result_emoji))
         game['attempts_left'] -= 1
 
-        display = '\n'.join([f"👤 <b>{name}</b>: <code>{g}</code> — {r}"
-                     for name, g, r in game['guesses']])
+        display = '\n'.join(
+            f"👤 <b>{name}</b>: <code>{guess}</code> — {result}"
+            for name, guess, result in game['guesses']
+        )
+        display = f"<blockquote>{display}</blockquote>"
 
         if guess == game['word']:
             game['status'] = 'finished'
@@ -2351,6 +2402,353 @@ class WordleGame:
         return self.games.get(f"wordle_chat_{chat_id}")
 
 wordle = WordleGame()
+WORDLE_FONT_PATH = Path(__file__).resolve().parent / 'fonts' / 'timesnewromanpsmt.ttf'
+WORDLE_TITLE_FONT_PATH = Path(__file__).resolve().parent / 'fonts' / 'ofont.ru_Impact.ttf'
+WORDLE_NICKNAME_FALLBACK_FONT_PATHS = (
+    Path(__file__).resolve().parent / 'fonts' / 'Carlito-Regular.ttf',
+    Path(__file__).resolve().parent / 'fonts' / 'Comic Sans MS.ttf',
+    Path(os.environ.get('WINDIR', r'C:\Windows')) / 'Fonts' / 'NotoSans-Regular.ttf',
+    Path(os.environ.get('WINDIR', r'C:\Windows')) / 'Fonts' / 'seguisym.ttf',
+    Path(os.environ.get('WINDIR', r'C:\Windows')) / 'Fonts' / 'cambria.ttc',
+    Path(os.environ.get('WINDIR', r'C:\Windows')) / 'Fonts' / 'javatext.ttf',
+    Path(os.environ.get('WINDIR', r'C:\Windows')) / 'Fonts' / 'himalaya.ttf',
+    Path(os.environ.get('WINDIR', r'C:\Windows')) / 'Fonts' / 'seguihis.ttf',
+)
+
+
+def render_wordle_board(game: dict) -> bytes:
+    import math
+
+    from PIL import Image, ImageDraw, ImageFont
+
+    length = int(game['length'])
+    attempts = int(game['attempts'])
+    guesses = game['guesses']
+    difficulty = WordleGame.DIFFICULTY_NAMES.get(game.get('difficulty'))
+    if not 4 <= length <= 6 or not 4 <= attempts <= 6 or difficulty is None:
+        raise ValueError("Некорректные настройки поля Wordle.")
+    if not WORDLE_FONT_PATH.is_file() or not WORDLE_TITLE_FONT_PATH.is_file():
+        raise FileNotFoundError("Не найдены шрифты для игрового поля Wordle.")
+
+    used_attempts = len(guesses)
+    tile_size = 72
+    tile_gap = 10
+    board_top = 160
+    board_height = attempts * tile_size + (attempts - 1) * tile_gap
+    footer_top = board_top + board_height
+    canvas_height = footer_top + 112
+
+    font_cache = {}
+    glyph_support_cache = {}
+
+    def load_font(path: Path, size: int):
+        key = (str(path), size)
+        if key not in font_cache:
+            font_cache[key] = ImageFont.truetype(str(path), size)
+        return font_cache[key]
+
+    def wordle_font(size: int):
+        return load_font(WORDLE_FONT_PATH, size)
+
+    def font_has_glyph(path: Path, size: int, character: str) -> bool:
+        key = (str(path), size, character)
+        if key not in glyph_support_cache:
+            font = load_font(path, size)
+            missing = font.getmask('\U0010ffff')
+            glyph = font.getmask(character)
+            glyph_support_cache[key] = (
+                glyph.size != missing.size or bytes(glyph) != bytes(missing)
+            )
+        return glyph_support_cache[key]
+
+    def nickname_runs(text: str, size: int):
+        base_font = wordle_font(size)
+        _initialize_graph_fonts()
+        fallback_font_paths = tuple(
+            dict.fromkeys(
+                [Path(path) for path in GRAPH_FONT_OPTIONS.values()]
+                + list(_get_graph_local_text_font_paths())
+                + list(WORDLE_NICKNAME_FALLBACK_FONT_PATHS)
+            )
+        )
+        runs = []
+        for cluster, is_emoji in split_graph_text(text):
+            is_emoji = is_emoji or '\u20e3' in cluster
+            if is_emoji:
+                run_font = _get_meme_emoji_font(cluster, size)
+                if run_font is None:
+                    raise RuntimeError("Не найден Noto Emoji шрифт для ника Wordle.")
+            else:
+                run_font = base_font
+                visible_characters = [
+                    char for char in cluster
+                    if char not in {'\ufe0e', '\ufe0f', '\u200d', '\u200c'}
+                    and not 0x1F3FB <= ord(char) <= 0x1F3FF
+                    and unicodedata.category(char) != 'Cf'
+                ]
+                if any(
+                    not font_has_glyph(WORDLE_FONT_PATH, size, char)
+                    for char in visible_characters
+                ):
+                    for path in fallback_font_paths:
+                        if path.is_file() and all(
+                            font_has_glyph(path, size, char)
+                            for char in visible_characters
+                        ):
+                            run_font = load_font(path, size)
+                            break
+            if runs and runs[-1][1] is run_font and runs[-1][2] == is_emoji:
+                runs[-1] = (runs[-1][0] + cluster, run_font, is_emoji)
+            else:
+                runs.append((cluster, run_font, is_emoji))
+        return runs
+
+    def nickname_layout(draw, text: str, size: int):
+        runs = nickname_runs(text, size)
+        x = 0
+        boxes = []
+        for run_text, run_font, _ in runs:
+            box = draw.textbbox((x, 0), run_text, font=run_font)
+            boxes.append(box)
+            x += draw.textlength(run_text, font=run_font)
+        if not boxes:
+            return runs, (0, 0, 0, 0)
+        return runs, (
+            min(box[0] for box in boxes),
+            min(box[1] for box in boxes),
+            max(x, *(box[2] for box in boxes)),
+            max(box[3] for box in boxes),
+        )
+
+    def wrap_nickname(text: str, size: int, max_width: int, draw):
+        lines = []
+        current = ''
+        for cluster, _ in split_graph_text(text):
+            candidate = current + cluster
+            _, bounds = nickname_layout(draw, candidate, size)
+            if not current or bounds[2] - bounds[0] <= max_width:
+                current = candidate
+                continue
+
+            last_space = current.rfind(' ')
+            if last_space > 0:
+                lines.append(current[:last_space].rstrip())
+                current = current[last_space + 1:] + cluster
+            else:
+                lines.append(current)
+                current = cluster
+        if current:
+            lines.append(current.strip())
+
+        if len(lines) > 3:
+            lines = lines[:3]
+            last_line = lines[-1]
+            while last_line:
+                _, bounds = nickname_layout(draw, last_line + '...', size)
+                if bounds[2] - bounds[0] <= max_width:
+                    break
+                last_clusters = split_graph_text(last_line)
+                last_line = ''.join(cluster for cluster, _ in last_clusters[:-1])
+            lines[-1] = last_line + '...'
+        return [nickname_layout(draw, line, size) for line in lines]
+
+    def draw_nickname(draw, position, runs, bounds, color: str) -> None:
+        line_height = bounds[3] - bounds[1]
+        x = 0
+        for run_text, run_font, is_emoji in runs:
+            run_bounds = draw.textbbox((x, 0), run_text, font=run_font)
+            run_height = run_bounds[3] - run_bounds[1]
+            text_position = (
+                position[0] + x - bounds[0],
+                position[1] + (line_height - run_height) // 2 - run_bounds[1],
+            )
+            try:
+                draw.text(
+                    text_position,
+                    run_text,
+                    font=run_font,
+                    fill=color,
+                    embedded_color=is_emoji,
+                )
+            except OSError as exc:
+                if not is_emoji or 'SVG hooks have not been set' not in str(exc):
+                    raise
+                draw.text(
+                    text_position,
+                    run_text,
+                    font=run_font,
+                    fill=color,
+                    embedded_color=False,
+                )
+            x += draw.textlength(run_text, font=run_font)
+
+    title_font = ImageFont.truetype(str(WORDLE_TITLE_FONT_PATH), 52)
+    metadata_font = wordle_font(22)
+    letter_font = wordle_font(40)
+    result_font = wordle_font(30)
+    footer_font = wordle_font(20)
+    player_names = [html.unescape(str(entry[0])) for entry in guesses]
+    measure_draw = ImageDraw.Draw(Image.new('RGB', (1, 1), '#ffffff'))
+    board_width = length * tile_size + (length - 1) * tile_gap
+    canvas_width = max(760, board_width + 64)
+    board_left = (canvas_width - board_width) // 2
+    max_player_width = max(0, board_left - 46)
+    player_layouts = []
+    for name in player_names:
+        name_length = max(1, len(split_graph_text(name)))
+        preferred_size = max(14, min(24, round(26 - name_length * 0.18)))
+        for font_size in range(preferred_size, 13, -1):
+            runs, bounds = nickname_layout(measure_draw, name, font_size)
+            if bounds[2] - bounds[0] <= max_player_width:
+                player_layouts.append([(runs, bounds)])
+                break
+        else:
+            player_layouts.append(wrap_nickname(name, 14, max_player_width, measure_draw))
+
+    image = Image.new('RGB', (canvas_width, canvas_height), '#ffffff')
+    draw = ImageDraw.Draw(image)
+
+    def draw_centered(text: str, y: int, font, color: str) -> None:
+        draw.text((canvas_width // 2, y), text, font=font, fill=color, anchor='mm')
+
+    draw_centered('WORDLE', 43, title_font, '#202124')
+    draw.line((32, 83, canvas_width - 32, 83), fill='#e1e4e8', width=2)
+    draw_centered(
+        f"СЛОЖНОСТЬ: {difficulty.upper()}",
+        119, metadata_font, '#3f4852',
+    )
+    tile_colors = {
+        '🟩': '#6aaa64',
+        '🟨': '#c9b458',
+        '⬛': '#787c7e',
+    }
+    for row in range(attempts):
+        y = board_top + row * (tile_size + tile_gap)
+        guess = guesses[row][1] if row < used_attempts else ''
+        feedback = guesses[row][2] if row < used_attempts else ''
+        if row < used_attempts:
+            player_lines = player_layouts[row]
+            line_heights = [
+                bounds[3] - bounds[1] for _, bounds in player_lines
+            ]
+            line_gap = 1
+            total_height = sum(line_heights) + line_gap * (len(player_lines) - 1)
+            line_y = y + (tile_size - total_height) // 2
+            for (player_runs, player_bounds), line_height in zip(player_lines, line_heights):
+                player_width = player_bounds[2] - player_bounds[0]
+                draw_nickname(
+                    draw,
+                    (
+                        board_left - 14 - player_width,
+                        line_y,
+                    ),
+                    player_runs,
+                    player_bounds,
+                    '#229ed9',
+                )
+                line_y += line_height + line_gap
+        for column in range(length):
+            x = board_left + column * (tile_size + tile_gap)
+            filled = row < used_attempts
+            fill = tile_colors.get(feedback[column], '#787c7e') if filled else '#ffffff'
+            outline = fill if filled else '#d3d7da'
+            draw.rectangle(
+                (x, y, x + tile_size - 1, y + tile_size - 1),
+                fill=fill,
+                outline=outline,
+                width=3,
+            )
+            if filled:
+                draw.text(
+                    (x + tile_size // 2, y + tile_size // 2),
+                    guess[column].upper(),
+                    font=letter_font,
+                    fill='#ffffff',
+                    anchor='mm',
+                )
+
+    draw.line(
+        (32, footer_top + 18, canvas_width - 32, footer_top + 18),
+        fill='#e1e4e8',
+        width=2,
+    )
+    finished = game.get('status') == 'finished'
+    won = bool(guesses and guesses[-1][1] == game['word'])
+    if finished and won:
+        draw_centered('ПОБЕДА!', footer_top + 52, result_font, '#4f9b58')
+        draw_centered(
+            f"УГАДАНО ЗА {used_attempts} ИЗ {attempts} ПОПЫТОК",
+            footer_top + 85, footer_font, '#65717d',
+        )
+    elif finished:
+        draw_centered('ПОПЫТКИ ЗАКОНЧИЛИСЬ', footer_top + 48, metadata_font, '#c44d4d')
+        draw_centered(
+            f"ЗАГАДАННОЕ СЛОВО: {game['word'].upper()}",
+            footer_top + 82, footer_font, '#65717d',
+        )
+    else:
+        draw_centered(
+            f"ОСТАЛОСЬ ПОПЫТОК: {attempts - used_attempts}",
+            footer_top + 57, result_font, '#3f4852',
+        )
+
+    output = BytesIO()
+    image.save(output, format='PNG')
+    return output.getvalue()
+
+
+def get_wordle_board_caption(game: dict) -> str:
+    length = game['length']
+    used_attempts = len(game['guesses'])
+    attempts = game['attempts']
+    if game.get('status') == 'finished':
+        if game['guesses'] and game['guesses'][-1][1] == game['word']:
+            return f"🎉 <b>Победа!</b> Слово угадано за {used_attempts} из {attempts} попыток."
+        return (
+            f"😞 <b>Попытки закончились.</b> Загаданное слово: "
+            f"<code>{html.escape(game['word'])}</code>."
+        )
+    return (
+        f"🎯 Попытки: {used_attempts}/{attempts}. "
+        f"Ответьте на это сообщение словом из {length} букв."
+    )
+
+
+async def send_wordle_game_board(
+    message: Message,
+    user_id: int,
+    chat_id: int,
+    length: int,
+    attempts: int,
+    difficulty: str,
+) -> Optional[Message]:
+    success, response = wordle.start_chat_game(
+        chat_id, user_id, length, attempts, difficulty
+    )
+    if not success:
+        await message.answer(response)
+        return None
+
+    game = wordle.get_chat_game(chat_id)
+    try:
+        image_bytes = await asyncio.to_thread(render_wordle_board, game)
+        game_message = await message.answer_photo(
+            BufferedInputFile(image_bytes, 'wordle_board.png'),
+            caption=get_wordle_board_caption(game),
+        )
+    except (ImportError, OSError, ValueError):
+        wordle.exit_chat_game(chat_id)
+        logger.exception("Не удалось создать игровое поле Wordle в чате %s", chat_id)
+        await message.answer("❌ Не удалось создать поле Wordle. Попробуйте позже.")
+        return None
+    except TelegramAPIError:
+        wordle.exit_chat_game(chat_id)
+        raise
+
+    wordle.set_game_message(user_id, chat_id, game_message.message_id)
+    return game_message
+
+
 MARRIAGE_PROPOSAL_TTL = 60 * 60
 
 
@@ -2384,6 +2782,537 @@ bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTM
 dp = Dispatcher()
 router = Router()
 dp.include_router(router)
+
+FIRE_QUERY_TERMS = ('огонек', 'продлить', 'серия', 'streak', 'flame')
+
+
+def _fire_connect():
+    connection = sqlite3.connect(str(DATABASE_FILE), timeout=30)
+    connection.execute("PRAGMA busy_timeout=30000")
+    return connection
+
+
+def _get_user_fire(connection: sqlite3.Connection, user_id: int):
+    return connection.execute(
+        "SELECT chat_instance, first_user_id, second_user_id, streak, last_renewed "
+        "FROM fire_streaks WHERE first_user_id = ? OR second_user_id = ?",
+        (user_id, user_id),
+    ).fetchone()
+
+
+def _fire_keyboard(action: str, button_text: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=button_text, callback_data=f"fire:{action}")
+    ]])
+
+
+def _fire_active_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🔥 Продлить", callback_data="fire:renew"),
+        InlineKeyboardButton(text="👀 Посмотреть", callback_data="fire:view"),
+    ]])
+
+
+def _fire_day_label(days: int) -> str:
+    if 11 <= days % 100 <= 14:
+        return "дней"
+    if days % 10 == 1:
+        return "день"
+    if 2 <= days % 10 <= 4:
+        return "дня"
+    return "дней"
+
+
+def _fire_visual_style(streak: int):
+    if streak >= 120:
+        return 1.0, "#ec4f9b", "#ff91c4", "#fff0fa", "#54263f", "#c64c87"
+    if streak >= 60:
+        return 1.0, "#6d43d2", "#a66cff", "#edddff", "#30234b", "#7755b4"
+    if streak >= 30:
+        return 1.0, "#9b59d0", "#e0a1ff", "#ffd7a3", "#3c2948", "#9660b0"
+    if streak >= 14:
+        return 1.0, "#d93639", "#ff734e", "#ffd6ad", "#4b252e", "#c74c4f"
+    if streak >= 7:
+        return 1.0, "#f35b3d", "#ff9f43", "#fff1b8", "#402333", "#a94d43"
+    if streak >= 3:
+        return 0.8, "#f2763e", "#ffb84d", "#fff0b0", "#3d2930", "#ad6145"
+    return 0.62, "#ed8146", "#ffb64d", "#fff1c1", "#392830", "#a86445"
+
+
+def _render_fire_card(
+    title: str,
+    subtitle: str,
+    streak: int = 0,
+    extinguished: bool = False,
+    renewal_progress: bool = False,
+    last_renewed: Optional[str] = None,
+) -> bytes:
+    from PIL import Image, ImageDraw, ImageFont
+
+    width, height = 920, 600
+    image = Image.new("RGB", (width, height), "#171326")
+    draw = ImageDraw.Draw(image)
+    scale, outer_color, middle_color, inner_color, glow_color, accent_color = _fire_visual_style(streak)
+    if extinguished:
+        scale = 1.1
+        outer_color = "#514b5a"
+        middle_color = "#746777"
+        inner_color = "#99909b"
+        glow_color = "#302a38"
+        accent_color = "#625565"
+    for y in range(height):
+        blend = y / (height - 1)
+        color = (
+            int(24 + 42 * blend),
+            int(19 + 8 * blend),
+            int(43 + 7 * blend),
+        )
+        draw.line((0, y, width, y), fill=color)
+
+    draw.rounded_rectangle(
+        (24, 24, width - 24, height - 24),
+        radius=42,
+        fill="#211a2d",
+        outline=accent_color,
+        width=3,
+    )
+    center_x = width // 2
+    flame_center_y = 292
+    glow_width = round((92 if extinguished else 152) * scale)
+    glow_height = round((34 if extinguished else 158) * scale)
+    draw.ellipse(
+        (
+            center_x - glow_width,
+            flame_center_y - glow_height,
+            center_x + glow_width,
+            flame_center_y + glow_height,
+        ),
+        fill=glow_color,
+    )
+
+    def scale_point(point):
+        x, y = point
+        return round(center_x + x * scale), round(flame_center_y + y * scale)
+
+    def scale_box(box):
+        left, top, right, bottom = box
+        return (
+            round(center_x + left * scale),
+            round(flame_center_y + top * scale),
+            round(center_x + right * scale),
+            round(flame_center_y + bottom * scale),
+        )
+
+    if extinguished:
+        draw.ellipse(scale_box((-72, 98, 72, 143)), fill="#514653")
+        draw.polygon(
+            [scale_point(point) for point in (
+                (-79, 125), (-54, 105), (-31, 121), (-7, 99),
+                (17, 122), (39, 108), (75, 130), (58, 148), (-61, 148),
+            )],
+            fill="#746777",
+        )
+        draw.line(
+            [scale_point(point) for point in (
+                (-52, 134), (-26, 129), (0, 137), (31, 131), (53, 136),
+            )],
+            fill="#b0a1a5",
+            width=5,
+        )
+        draw.arc(scale_box((-41, -31, 14, 79)), 170, 315, fill="#8f8492", width=5)
+        draw.arc(scale_box((-13, -72, 43, 42)), 195, 335, fill="#766d80", width=4)
+        draw.arc(scale_box((-51, -104, 8, 11)), 185, 325, fill="#625b70", width=3)
+    else:
+        flame = [
+            (0, -147), (42, -77), (100, -115), (91, -27), (133, 21),
+            (113, 83), (68, 128), (0, 146), (-69, 128), (-116, 86),
+            (-132, 27), (-101, -32), (-62, 2), (-49, -78),
+        ]
+        draw.polygon([scale_point(point) for point in flame], fill=outer_color)
+        draw.ellipse(scale_box((-89, 45, 89, 147)), fill=middle_color)
+        inner_flame = [
+            (4, -13), (39, 39), (62, 64), (49, 105), (13, 128),
+            (-31, 121), (-56, 92), (-52, 58), (-27, 75), (-17, 30),
+        ]
+        draw.polygon([scale_point(point) for point in inner_flame], fill=inner_color)
+        draw.ellipse(scale_box((-26, 85, 26, 129)), fill="#fff7df")
+
+    title_font = ImageFont.truetype(str(WORDLE_TITLE_FONT_PATH), 52)
+    subtitle_font = ImageFont.truetype(str(WORDLE_FONT_PATH), 30)
+    draw.text((center_x, 83), title, font=title_font, fill="#fff4e8", anchor="mm")
+    if renewal_progress:
+        draw.text(
+            (center_x, 466),
+            f"ДЕНЬ {streak}",
+            font=subtitle_font,
+            fill="#f8d8c8",
+            anchor="mm",
+        )
+        today = kaliningrad_now().date()
+        renewed_date = datetime.fromisoformat(last_renewed).date() if last_renewed else None
+        streak_start = (
+            renewed_date - timedelta(days=max(0, streak - 1))
+            if renewed_date else None
+        )
+        week_start = today - timedelta(days=today.weekday())
+        weekday_labels = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
+        circle_font = ImageFont.truetype(str(WORDLE_FONT_PATH), 20)
+        day_font = ImageFont.truetype(str(WORDLE_FONT_PATH), 17)
+        spacing = 104
+        first_x = center_x - spacing * 3
+        circle_y = 520
+        for day_offset, weekday_label in enumerate(weekday_labels):
+            current_date = week_start + timedelta(days=day_offset)
+            circle_x = first_x + spacing * day_offset
+            completed = (
+                renewed_date is not None
+                and streak_start <= current_date <= renewed_date
+            )
+            is_today = current_date == today
+            if completed:
+                fill = "#f2763e" if streak < 14 else _fire_visual_style(streak)[1]
+                outline = fill
+                label_color = "#fff4e8"
+            elif is_today:
+                fill = "#30243a"
+                outline = "#ffb84d"
+                label_color = "#ffcf7a"
+            else:
+                fill = "#302a38"
+                outline = "#625565"
+                label_color = "#a99eae"
+            draw.ellipse(
+                (circle_x - 23, circle_y - 23, circle_x + 23, circle_y + 23),
+                fill=fill,
+                outline=outline,
+                width=3 if is_today else 2,
+            )
+            draw.text(
+                (circle_x, circle_y),
+                str(current_date.day),
+                font=circle_font,
+                fill="#fff4e8" if completed or is_today else "#b8aebd",
+                anchor="mm",
+            )
+            draw.text(
+                (circle_x, 558),
+                weekday_label,
+                font=day_font,
+                fill=label_color,
+                anchor="mm",
+            )
+    else:
+        draw.text((center_x, 516), subtitle, font=subtitle_font, fill="#f8d8c8", anchor="mm")
+
+    output = BytesIO()
+    image.save(output, format="PNG", optimize=True)
+    return output.getvalue()
+
+
+async def _fire_photo_file_id(image_bytes: bytes) -> str:
+    image_hash = hashlib.sha256(image_bytes).hexdigest()
+    connection = _fire_connect()
+    try:
+        row = connection.execute(
+            "SELECT file_id FROM fire_image_cache WHERE image_hash = ?",
+            (image_hash,),
+        ).fetchone()
+    finally:
+        connection.close()
+    if row:
+        return row[0]
+
+    uploaded = await bot.send_photo(
+        FIRE_IMAGE_CACHE_CHAT_ID,
+        BufferedInputFile(image_bytes, filename=f"fire-{image_hash[:12]}.png"),
+    )
+    if not uploaded.photo:
+        raise RuntimeError("Telegram не вернул file_id для карточки огонька.")
+    file_id = uploaded.photo[-1].file_id
+
+    connection = _fire_connect()
+    try:
+        with connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO fire_image_cache (image_hash, file_id) VALUES (?, ?)",
+                (image_hash, file_id),
+            )
+        row = connection.execute(
+            "SELECT file_id FROM fire_image_cache WHERE image_hash = ?",
+            (image_hash,),
+        ).fetchone()
+    finally:
+        connection.close()
+    if not row:
+        raise RuntimeError("Не удалось сохранить file_id карточки огонька.")
+    return row[0]
+
+
+async def _fire_inline_photo(
+    result_id: str,
+    title: str,
+    description: str,
+    caption: str,
+    action: str,
+    button_text: str,
+    image_title: str,
+    image_subtitle: str,
+    streak: int = 0,
+    extinguished: bool = False,
+    renewal_progress: bool = False,
+    last_renewed: Optional[str] = None,
+) -> InlineQueryResultCachedPhoto:
+    file_id = await _fire_photo_file_id(
+        _render_fire_card(
+            image_title,
+            image_subtitle,
+            streak,
+            extinguished,
+            renewal_progress,
+            last_renewed,
+        )
+    )
+    return InlineQueryResultCachedPhoto(
+        id=result_id,
+        photo_file_id=file_id,
+        title=title,
+        description=description,
+        caption=caption,
+        parse_mode="HTML",
+        reply_markup=_fire_keyboard(action, button_text),
+    )
+
+
+@router.inline_query()
+async def fire_inline_query(query: InlineQuery):
+    if query.chat_type != "private":
+        await query.answer(results=[], cache_time=0, is_personal=True)
+        return
+
+    text = query.query.strip().casefold().replace('ё', 'е')
+    if text and not any(term in text for term in FIRE_QUERY_TERMS):
+        await query.answer(results=[], cache_time=0, is_personal=True)
+        return
+
+    connection = _fire_connect()
+    try:
+        fire = _get_user_fire(connection, query.from_user.id)
+    finally:
+        connection.close()
+
+    if fire is None or fire[2] is None:
+        results = [await _fire_inline_photo(
+            "fire_create",
+            "✨ Предложить разжечь огонёк",
+            "Начните вашу общую серию",
+            "✨ <b>Давайте разожжём огонёк вместе?</b>\nНажмите кнопку, чтобы предложить начать.",
+            "create",
+            "✨ Разжечь огонёк",
+            "РАЗЖЕЧЬ ОГОНЁК",
+            "Давайте вырастим его вместе",
+            extinguished=True,
+        )]
+    else:
+        streak_text = f"Серия: {fire[3]} {_fire_day_label(fire[3])}"
+        results = [
+            await _fire_inline_photo(
+                "fire_renew",
+                "🔥 Продлить огонёк",
+                "Оба участника должны подтвердить продление",
+                f"🔥 <b>Продлим огонёк?</b>\n{streak_text}",
+                "renew",
+                "🔥 Продлить",
+                "ВАШ ОГОНЁК",
+                streak_text,
+                fire[3],
+                renewal_progress=True,
+                last_renewed=fire[4],
+            ),
+            await _fire_inline_photo(
+                "fire_view",
+                "👀 Посмотреть на огонёк",
+                "Узнать текущую серию",
+                f"🔥 <b>Ваш огонёк</b>\n{streak_text}",
+                "view",
+                "👀 Посмотреть",
+                "ВАШ ОГОНЁК",
+                streak_text,
+                fire[3],
+            ),
+        ]
+    await query.answer(results=results, cache_time=0, is_personal=True)
+
+
+@router.callback_query(F.data.startswith("fire:"))
+async def fire_callback(call: CallbackQuery):
+    if not call.from_user or not call.inline_message_id or not call.chat_instance:
+        await call.answer("Огонёк работает только в личной переписке.", show_alert=True)
+        return
+
+    action = call.data.split(":", 1)[1]
+    today = kaliningrad_now().date()
+    today_text = today.isoformat()
+    image_streak = 0
+    image_extinguished = False
+    image_renewal_progress = False
+    image_last_renewed = None
+    connection = _fire_connect()
+    try:
+        with connection:
+            fire = connection.execute(
+                "SELECT first_user_id, second_user_id, streak, last_renewed "
+                "FROM fire_streaks WHERE chat_instance = ?",
+                (call.chat_instance,),
+            ).fetchone()
+
+            if action == "create":
+                existing = _get_user_fire(connection, call.from_user.id)
+                if existing and existing[0] != call.chat_instance:
+                    response = "У вас уже есть огонёк в другой личной переписке."
+                elif fire and fire[2] is not None:
+                    response = "Огонёк уже создан! Нажмите «Продлить» или «Посмотреть»."
+                elif fire:
+                    if fire[0] == call.from_user.id:
+                        response = "Ждём, когда собеседник подтвердит огонёк."
+                    else:
+                        connection.execute(
+                            "UPDATE fire_streaks SET second_user_id = ?, streak = 1, last_renewed = ? "
+                            "WHERE chat_instance = ?",
+                            (call.from_user.id, today_text, call.chat_instance),
+                        )
+                        connection.executemany(
+                            "INSERT INTO fire_renewals (chat_instance, renewal_date, user_id) "
+                            "VALUES (?, ?, ?)",
+                            ((call.chat_instance, today_text, user_id)
+                             for user_id in (fire[0], call.from_user.id)),
+                        )
+                        fire = (fire[0], call.from_user.id, 1, today_text)
+                        response = "Огонёк создан! Серия: 1 день 🔥"
+                elif existing:
+                    response = "У вас уже есть огонёк в другой личной переписке."
+                else:
+                    connection.execute(
+                        "INSERT INTO fire_streaks (chat_instance, first_user_id) VALUES (?, ?)",
+                        (call.chat_instance, call.from_user.id),
+                    )
+                    response = "Предложение отправлено — ждём подтверждения собеседника."
+
+                if fire and fire[2] is not None:
+                    markup = _fire_active_keyboard()
+                    image_title = "ВАШ ОГОНЁК"
+                    image_subtitle = f"Серия: {fire[2]} {_fire_day_label(fire[2])}"
+                    image_streak = fire[2]
+                elif fire or response.startswith("Предложение"):
+                    markup = _fire_keyboard("create", "🔥 Подтвердить огонёк")
+                    image_title = "РАЗЖЕЧЬ ОГОНЁК"
+                    image_subtitle = "Давайте вырастим его вместе"
+                    image_extinguished = True
+                else:
+                    markup = _fire_keyboard("create", "🔥 Создать огонёк")
+                    image_title = "СОЗДАТЬ ОГОНЁК"
+                    image_subtitle = "Предложите зажечь огонёк вместе"
+                message_text = f"🔥 <b>{html.escape(response)}</b>"
+
+            elif action == "renew":
+                if not fire or fire[1] is None:
+                    await call.answer("Сначала создайте огонёк вместе в этой переписке.", show_alert=True)
+                    return
+                if call.from_user.id not in fire[:2]:
+                    await call.answer("Этот огонёк создан не для вас.", show_alert=True)
+                    return
+
+                streak, last_renewed = fire[2], fire[3]
+                connection.execute(
+                    "DELETE FROM fire_renewals WHERE chat_instance = ? AND renewal_date < ?",
+                    (call.chat_instance, today_text),
+                )
+                if last_renewed and (today - datetime.fromisoformat(last_renewed).date()).days > 1:
+                    streak, last_renewed = 0, None
+
+                already_renewed = connection.execute(
+                    "SELECT 1 FROM fire_renewals "
+                    "WHERE chat_instance = ? AND renewal_date = ? AND user_id = ?",
+                    (call.chat_instance, today_text, call.from_user.id),
+                ).fetchone()
+                if already_renewed:
+                    response = "Вы уже подтвердили огонёк сегодня."
+                else:
+                    connection.execute(
+                        "INSERT INTO fire_renewals (chat_instance, renewal_date, user_id) "
+                        "VALUES (?, ?, ?)",
+                        (call.chat_instance, today_text, call.from_user.id),
+                    )
+                    renewer_count = connection.execute(
+                        "SELECT COUNT(*) FROM fire_renewals "
+                        "WHERE chat_instance = ? AND renewal_date = ?",
+                        (call.chat_instance, today_text),
+                    ).fetchone()[0]
+                    if renewer_count == 2:
+                        streak = streak + 1 if last_renewed == (today - timedelta(days=1)).isoformat() else 1
+                        connection.execute(
+                            "UPDATE fire_streaks SET streak = ?, last_renewed = ? "
+                            "WHERE chat_instance = ?",
+                            (streak, today_text, call.chat_instance),
+                        )
+                        response = f"Огонёк продлён! Серия: {streak} дн. 🔥"
+                    else:
+                        response = "Ваше продление принято — ждём второго участника."
+                message_text = f"🔥 <b>{html.escape(response)}</b>"
+                markup = _fire_active_keyboard()
+                renewal_count = connection.execute(
+                    "SELECT COUNT(*) FROM fire_renewals "
+                    "WHERE chat_instance = ? AND renewal_date = ?",
+                    (call.chat_instance, today_text),
+                ).fetchone()[0]
+                if renewal_count == 2:
+                    image_title = "ОГОНЁК ПРОДЛЁН"
+                    image_subtitle = f"Серия: {streak} {_fire_day_label(streak)}"
+                else:
+                    image_title = "ЖДЁМ ВТОРОГО"
+                    image_subtitle = "Подтвердите продление вдвоём"
+                image_streak = streak or 1
+                image_renewal_progress = True
+                image_last_renewed = (
+                    today_text if renewal_count == 2 else last_renewed
+                )
+
+            elif action == "view":
+                if not fire or fire[1] is None or call.from_user.id not in fire[:2]:
+                    await call.answer("В этой переписке пока нет вашего огонька.", show_alert=True)
+                    return
+                last_renewed = datetime.fromisoformat(fire[3]).date() if fire[3] else None
+                if last_renewed and (today - last_renewed).days > 1:
+                    response = f"Серия прервана. Последнее продление: {last_renewed.isoformat()}."
+                else:
+                    response = f"Текущая серия: {fire[2]} дн. Последнее продление: {last_renewed or 'сегодня'}."
+                await call.answer(f"🔥 {response}", show_alert=True)
+                return
+            else:
+                await call.answer("Неизвестное действие.", show_alert=True)
+                return
+    finally:
+        connection.close()
+
+    await call.answer(response)
+    file_id = await _fire_photo_file_id(
+        _render_fire_card(
+            image_title,
+            image_subtitle,
+            image_streak,
+            image_extinguished,
+            image_renewal_progress,
+            image_last_renewed,
+        )
+    )
+    await bot.edit_message_media(
+        inline_message_id=call.inline_message_id,
+        media=InputMediaPhoto(
+            media=file_id,
+            caption=message_text,
+            parse_mode=ParseMode.HTML,
+        ),
+        reply_markup=markup,
+    )
 
 
 @router.errors()
@@ -2629,8 +3558,9 @@ def mention(chat_id: int, user: Union[User, int, str]) -> str:
             if user.username:
                 safe_username = html.escape(str(user.username), quote=True)
                 return f'<a href="https://t.me/{safe_username}">{safe_name}</a>'
-            else:
+            if user.id >= 0:
                 return f'<a href="tg://user?id={user.id}">{safe_name}</a>'
+            return safe_name
         if isinstance(user, int):
             cache_key = f"mention_{chat_id}_{user}"
             cached = mention_cache.get(cache_key)
@@ -2643,6 +3573,8 @@ def mention(chat_id: int, user: Union[User, int, str]) -> str:
             safe_username = html.escape(str(username), quote=True)
             if username:
                 result = f'<a href="https://t.me/{safe_username}">{display}</a>'
+            elif user < 0:
+                result = display
             else:
                 result = f'<a href="tg://user?id={user}">{display}</a>'
             mention_cache.set(cache_key, result)
@@ -2715,7 +3647,7 @@ async def get_target(msg: Message, arg: str = None) -> Optional[int]:
         if mention_span:
             return mention_span[0]
 
-    if arg and arg.casefold().startswith('id:') and arg[3:].isdigit():
+    if arg and re.fullmatch(r'id:-?\d+', arg, re.IGNORECASE):
         return int(arg[3:])
 
     # Если это @username
@@ -2739,7 +3671,7 @@ async def get_target(msg: Message, arg: str = None) -> Optional[int]:
         return None
 
     # Если это числовой ID
-    if arg and arg.isdigit():
+    if arg and (arg.isdigit() or re.fullmatch(r'-\d+', arg)):
         return int(arg)
 
     # Поиск по имени (только в сохранённых)
@@ -2758,9 +3690,14 @@ async def get_target(msg: Message, arg: str = None) -> Optional[int]:
 def has_explicit_target(msg: Message, arg: Optional[str]) -> bool:
     if not arg:
         return False
-    if arg.casefold().startswith('id:') and arg[3:].isdigit():
+    if re.fullmatch(r'id:-?\d+', arg, re.IGNORECASE):
         return True
-    if get_target_mention_span(msg, arg) or arg.startswith('@') or arg.isdigit():
+    if (
+        get_target_mention_span(msg, arg)
+        or arg.startswith('@')
+        or arg.isdigit()
+        or re.fullmatch(r'-\d+', arg)
+    ):
         return True
     return storage.get_user_by_name(msg.chat.id, arg.strip().casefold()) is not None
 
@@ -2997,6 +3934,8 @@ def get_command_aliases(command: str) -> List[str]:
 
 async def is_telegram_admin(chat_id: int, uid: int) -> bool:
     """Проверяет реальные права пользователя в Telegram перед модерацией."""
+    if uid < 0:
+        return False
     try:
         member = await bot.get_chat_member(chat_id, uid)
         return member.status in ('administrator', 'creator')
@@ -3006,6 +3945,8 @@ async def is_telegram_admin(chat_id: int, uid: int) -> bool:
 
 
 async def is_anti_spam_admin(chat_id: int, uid: int) -> bool:
+    if uid < 0:
+        return False
     cache_key = f"{chat_id}:{uid}"
     cached_status = anti_spam_admin_cache.get(cache_key)
     if cached_status is not None:
@@ -3089,6 +4030,12 @@ async def require_target_not_telegram_admin(msg: Message, target_id: int) -> boo
 
 
 async def require_telegram_admin(msg: Message) -> bool:
+    if msg.sender_chat and msg.sender_chat.type == 'channel':
+        rank = storage.peek_user(msg.chat.id, msg.from_user.id).get('rank', 0)
+        if rank >= 1:
+            return True
+        await msg.answer("❌ Для таких действий каналу нужен ранг 1+.")
+        return False
     if await is_telegram_admin(msg.chat.id, msg.from_user.id):
         return True
     await msg.answer("❌ Нужны права администратора Telegram для этой команды.")
@@ -3190,6 +4137,25 @@ def get_graph_emoji_fonts() -> Tuple[Tuple[str, Any], ...]:
     return tuple(fonts)
 
 
+@lru_cache(maxsize=8)
+def _get_graph_text_font_glyphs(font_paths: Tuple[str, ...]) -> Tuple[Tuple[str, Any], ...]:
+    try:
+        from matplotlib.ft2font import FT2Font
+    except ImportError:
+        return ()
+
+    fonts = []
+    for path in font_paths:
+        if 'emoji' in Path(path).stem.casefold() or Path(path).stem.casefold().startswith('seguiemj'):
+            continue
+        try:
+            glyphs = FT2Font(path).get_charmap()
+        except (OSError, RuntimeError):
+            continue
+        fonts.append((path, glyphs))
+    return tuple(fonts)
+
+
 def split_graph_text(text: str) -> List[Tuple[str, bool]]:
     """Split text into grapheme-like clusters and mark emoji clusters for font fallback."""
     clusters = []
@@ -3250,8 +4216,9 @@ def add_graph_text(
     font_family: str = 'DejaVu Sans',
     font_options: Optional[Dict[str, str]] = None,
 ) -> None:
-    """Draw text with installed emoji fonts and readable fallback for unsupported emoji."""
+    """Draw graph text with fallback fonts for unsupported glyphs and emoji."""
     try:
+        from matplotlib import font_manager
         from matplotlib.font_manager import FontProperties
         from matplotlib.textpath import TextToPath
     except ImportError:
@@ -3266,11 +4233,24 @@ def add_graph_text(
         if font_path
         else FontProperties(family=font_family, weight=fontweight, size=fontsize)
     )
+    default_font_path = font_path or font_manager.findfont(default_font)
+    graph_font_paths = tuple(dict.fromkeys(
+        str(Path(path).resolve())
+        for path in (
+            default_font_path,
+            *selected_fonts.values(),
+            *_get_graph_local_text_font_paths(),
+        )
+    ))
+    graph_fonts = _get_graph_text_font_glyphs(graph_font_paths)
+    glyphs_by_font = dict(graph_fonts)
+    default_glyphs = glyphs_by_font.get(str(Path(default_font_path).resolve()), {})
     emoji_fonts = get_graph_emoji_fonts()
     runs = []
     for cluster, is_emoji in split_graph_text(text):
         properties = default_font
         font_key = None
+        fallback_kind = None
         display = cluster
         if is_emoji:
             codepoints = {
@@ -3288,6 +4268,7 @@ def add_graph_text(
             if selected_font:
                 properties = FontProperties(fname=selected_font, size=fontsize)
                 font_key = selected_font
+                fallback_kind = 'emoji'
             else:
                 names = [
                     unicodedata.name(char, '').lower().replace(' ', '_')
@@ -3295,14 +4276,35 @@ def add_graph_text(
                     if ord(char) >= 0x1F000 or ord(char) >= 0x2600
                 ]
                 display = f":{names[0]}:" if names and names[0] else ''
+        else:
+            codepoints = {
+                ord(char) for char in cluster
+                if char not in {'\ufe0f', '\ufe0e', '\u200d', '\u200c'}
+                and unicodedata.category(char) != 'Cf'
+            }
+            if codepoints and not codepoints.issubset(default_glyphs):
+                selected_font = next(
+                    (
+                        path for path, glyphs in graph_fonts
+                        if path != str(Path(default_font_path).resolve())
+                        and codepoints.issubset(glyphs)
+                    ),
+                    None,
+                )
+                if selected_font:
+                    properties = FontProperties(
+                        fname=selected_font, weight=fontweight, size=fontsize
+                    )
+                    font_key = selected_font
+                    fallback_kind = 'glyph'
         if not display:
             continue
-        if runs and runs[-1][0] == font_key:
-            runs[-1] = (font_key, runs[-1][1] + display, properties)
+        if runs and runs[-1][0] == font_key and runs[-1][3] == fallback_kind:
+            runs[-1] = (font_key, runs[-1][1] + display, properties, fallback_kind)
         else:
-            runs.append((font_key, display, properties))
+            runs.append((font_key, display, properties, fallback_kind))
 
-    for font_key, display, properties in runs:
+    for font_key, display, properties, fallback_kind in runs:
         artist = fig.text(
             x, y, display, color=color, fontproperties=properties,
             ha='left', va='center',
@@ -3314,7 +4316,7 @@ def add_graph_text(
             x += width / (fig.get_figwidth() * 72)
         except (OSError, RuntimeError, ValueError):
             artist.remove()
-            if font_key is None:
+            if fallback_kind != 'emoji':
                 raise
             name = next(
                 (
@@ -3355,6 +4357,30 @@ def remove_message_activity(chat_id: int, uid: int, activity_date: str):
     storage.invalidate_user_cache(chat_id, uid)
     storage.mark_dirty()
     
+def channel_identity_user(sender_chat) -> Optional[User]:
+    if not sender_chat or sender_chat.type != 'channel':
+        return None
+    return User(
+        id=sender_chat.id,
+        is_bot=False,
+        first_name=sender_chat.title or sender_chat.username or f"Канал {sender_chat.id}",
+        username=sender_chat.username,
+    )
+
+
+def callback_owner_matches(call: CallbackQuery, owner_id: int) -> bool:
+    if call.from_user and call.from_user.id == owner_id:
+        return True
+    if (
+        owner_id >= 0
+        or not call.message
+        or call.message.chat.type not in ('group', 'supergroup')
+    ):
+        return False
+    owner = storage.peek_user(call.message.chat.id, owner_id)
+    return owner.get('identity_type') == 'channel'
+
+
 class MessageStatsMiddleware(BaseMiddleware):
     async def __call__(self, handler, event, data):
         event_chat = getattr(event, 'chat', None)
@@ -3365,6 +4391,20 @@ class MessageStatsMiddleware(BaseMiddleware):
             and str(event_chat.id) in blocked_chats
         ):
             return None
+
+        if isinstance(event, Message):
+            updates = {}
+            sender_user = channel_identity_user(event.sender_chat)
+            if sender_user:
+                updates['from_user'] = sender_user
+            if event.reply_to_message:
+                reply_user = channel_identity_user(event.reply_to_message.sender_chat)
+                if reply_user:
+                    updates['reply_to_message'] = event.reply_to_message.model_copy(
+                        update={'from_user': reply_user}
+                    )
+            if updates:
+                event = event.model_copy(update=updates)
 
         if isinstance(event, Message) and event.from_user and not event.from_user.is_bot:
             if event.chat.type in ('group', 'supergroup'):
@@ -3377,6 +4417,8 @@ class MessageStatsMiddleware(BaseMiddleware):
                     user = storage.get_user(event.chat.id, event.from_user.id)
                     user['messages_count'] = user.get('messages_count', 0) + 1
                     storage.mark_dirty()
+            elif event.sender_chat and event.sender_chat.type == 'channel':
+                storage.update_user_from_message(event)
 
             if await handle_anti_spam(event):
                 return None
@@ -3492,10 +4534,52 @@ ACTIVITY_GRAPH_THEMES = {
     'dark_sunset': ('Закатная', 'dark', '#241817', '#33211f', '#ff9274', '#704039', '#c9a39a', '#fff5f1'),
     'dark_red': ('Багровый', 'dark', '#160606', '#260909', '#ff1a1a', '#801010', '#e08b8b', '#fff0f0'),
 }
+ACTIVITY_GRAPH_GRADIENTS = {
+    'light_default': ('#ffffff', '#eef0f4'),
+    'light_sand': ('#faf4e9', '#eee6d8'),
+    'light_sky': ('#f2f8ff', '#dfeeff'),
+    'light_mint': ('#f0faf4', '#dcefe4'),
+    'light_lavender': ('#f7f3ff', '#e4ddf5'),
+    'light_rose': ('#fff4f6', '#f4dce3'),
+    'light_red': ('#fff3f3', '#f3d9d9'),
+    'dark_default': ('#2a2519', '#1d1a11'),
+    'dark_midnight': ('#282c3e', '#1a1d2b'),
+    'dark_ocean': ('#1e3440', '#13232b'),
+    'dark_forest': ('#23382b', '#16241c'),
+    'dark_amethyst': ('#342641', '#211a2a'),
+    'dark_sunset': ('#402927', '#2b1c1a'),
+    'dark_red': ('#321012', '#200707'),
+}
 ACTIVITY_GRAPH_THEME_NAMES = {
     theme_id: theme[0] for theme_id, theme in ACTIVITY_GRAPH_THEMES.items()
 }
 GRAPH_FONTS_DIR = Path(__file__).parent / 'fonts'
+GRAPH_NICKNAME_FALLBACK_FONT_STEMS = frozenset({
+    'cambria', 'himalaya', 'javatext', 'seguihis', 'seguisym',
+})
+
+
+def _is_graph_emoji_font(path: Path) -> bool:
+    stem = path.stem.casefold()
+    return 'emoji' in stem or stem.startswith('seguiemj')
+
+
+def _is_graph_font_hidden_from_picker(path: Path) -> bool:
+    return (
+        _is_graph_emoji_font(path)
+        or path.stem.casefold() in GRAPH_NICKNAME_FALLBACK_FONT_STEMS
+    )
+
+
+def _get_graph_local_text_font_paths() -> Tuple[Path, ...]:
+    if not GRAPH_FONTS_DIR.is_dir():
+        return ()
+    return tuple(
+        path for path in sorted(GRAPH_FONTS_DIR.iterdir())
+        if path.is_file()
+        and path.suffix.casefold() in {'.ttf', '.otf', '.ttc'}
+        and not _is_graph_emoji_font(path)
+    )
 
 
 def load_graph_font_options() -> Dict[str, str]:
@@ -3510,7 +4594,9 @@ def load_graph_font_options() -> Dict[str, str]:
         if entry.fname
     }
     for font_path in sorted(GRAPH_FONTS_DIR.iterdir()):
-        if not font_path.is_file() or font_path.suffix.casefold() not in {'.ttf', '.otf'}:
+        if not font_path.is_file() or font_path.suffix.casefold() not in {'.ttf', '.otf', '.ttc'}:
+            continue
+        if _is_graph_font_hidden_from_picker(font_path):
             continue
         try:
             resolved_path = str(font_path.resolve())
@@ -3570,6 +4656,31 @@ def blend_graph_colors(first: str, second: str, first_ratio: float) -> str:
     return '#' + ''.join(f'{channel:02x}' for channel in mixed)
 
 
+def create_graph_gradient_image(first: str, second: str, width: int, height: int) -> Any:
+    import numpy as np
+
+    width = max(1, width)
+    height = max(1, height)
+    first_rgb = np.array(
+        [int(first[index:index + 2], 16) for index in (1, 3, 5)],
+        dtype=np.float32,
+    )
+    second_rgb = np.array(
+        [int(second[index:index + 2], 16) for index in (1, 3, 5)],
+        dtype=np.float32,
+    )
+    horizontal = np.linspace(0, 1, width, dtype=np.float32)[None, :]
+    vertical = np.linspace(0, 1, height, dtype=np.float32)[:, None]
+    progress = ((horizontal + vertical) / 2)[:, :, None]
+    colors = first_rgb + (second_rgb - first_rgb) * progress
+    dither = (
+        np.random.RandomState(0)
+        .random_sample((height, width, 1))
+        .astype(np.float32) - 0.5
+    )
+    return np.clip(np.floor(colors + dither + 0.5), 0, 255).astype(np.uint8)
+
+
 def derive_graph_colors(background: str) -> Tuple[List[str], str]:
     background = background.lower()
     red, green, blue = (
@@ -3595,6 +4706,18 @@ def derive_graph_colors(background: str) -> Tuple[List[str], str]:
         text = '#f4f5ff'
 
     return [background, panel, accent, grid, secondary, text], theme_id
+GRAPH_WAIT_MESSAGES = (
+    '<i>⏳ Подожди, рисую график…</i>',
+    '<i>📊 Сейчас построю график активности…</i>',
+    '<i>🖌️ График уже рисуется, секундочку…</i>',
+    '<i>📈 Собираю данные и строю график…</i>',
+    '<i>🎨 Готовлю холст для графика…</i>',
+    '<i>⌛ Ещё миг — готовлю график…</i>',
+    '<i>📉 Превращаю статистику в график…</i>',
+    '<i>🧮 Подсчитываю данные и рисую график…</i>',
+    '<i>✨ Навожу последние штрихи на графике…</i>',
+    '<i>📊 Подожди немного, готовлю визуализацию…</i>',
+)
 GRAPH_RENDER_LOCK = asyncio.Lock()
 activity_graph_wizards: Dict[Tuple[int, int], dict] = {}
 ACTIVITY_GRAPH_WIZARD_TTL = 10 * 60
@@ -3680,6 +4803,7 @@ def create_graph(
     settings: Optional[dict] = None,
     preview: bool = False,
     font_options: Optional[Dict[str, str]] = None,
+    chat_total_messages: Optional[int] = None,
 ) -> Optional[BytesIO]:
     if not MATPLOTLIB_AVAILABLE:
         return None
@@ -3717,14 +4841,38 @@ def create_graph(
             theme_id = 'dark_default'
         theme = ACTIVITY_GRAPH_THEMES.get(theme_id, ACTIVITY_GRAPH_THEMES['dark_default'])
         _, _, background, panel, accent, fill, muted, text_color = theme
+        gradient_start, gradient_end = ACTIVITY_GRAPH_GRADIENTS.get(
+            theme_id, ACTIVITY_GRAPH_GRADIENTS['dark_default']
+        )
+        gradient_start = blend_graph_colors(gradient_start, '#ffffff', 0.95)
+        gradient_end = blend_graph_colors(gradient_end, '#000000', 0.95)
         custom_colors = settings.get('colors')
         if isinstance(custom_colors, (list, tuple)) and len(custom_colors) == 6:
             background, panel, accent, fill, muted, text_color = custom_colors
+            gradient_start = blend_graph_colors(panel, '#ffffff', 0.95)
+            gradient_end = blend_graph_colors(panel, '#000000', 0.95)
         font_name = settings.get('font', DEFAULT_GRAPH_FONT)
         if font_name not in font_options:
             font_name = DEFAULT_GRAPH_FONT
+        graph_dpi = 1000 / 4.8
         fig = Figure(figsize=(10, 4.8), facecolor=background)
         FigureCanvasAgg(fig)
+        figure_background = create_graph_gradient_image(
+            blend_graph_colors(background, '#ffffff', 0.95),
+            blend_graph_colors(background, '#000000', 0.95),
+            round(fig.get_figwidth() * graph_dpi),
+            round(fig.get_figheight() * graph_dpi),
+        )
+        background_ax = fig.add_axes([0, 0, 1, 1], zorder=-1)
+        background_ax.set_axis_off()
+        background_ax.imshow(
+            figure_background,
+            extent=(0, 1, 0, 1),
+            origin='upper',
+            interpolation='nearest',
+            aspect='auto',
+            zorder=-1,
+        )
         ax = fig.subplots()
         fig.subplots_adjust(left=0.09, right=0.97, top=0.77, bottom=0.19)
         ax.set_facecolor(panel)
@@ -3741,34 +4889,86 @@ def create_graph(
             font_family=font_name, font_options=font_options,
         )
         total_messages = sum(messages)
-        active_days = sum(1 for count in messages if count > 0)
-        average = total_messages / days if days else 0
+        median_per_day = round(statistics.median(messages)) if messages else 0
+        average_per_day = round(total_messages / len(messages)) if messages else 0
+        summary_parts = [
+            f'{total_messages:,} сообщений',
+            f'медиана {median_per_day:,}',
+            f'{average_per_day:,} в день',
+        ]
+        if chat_total_messages is not None:
+            chat_share = (
+                total_messages / chat_total_messages * 100
+                if chat_total_messages > 0 else 0
+            )
+            summary_parts.append(f'{chat_share:.1f}% сообщений чата')
         add_graph_text(
             fig,
-            f'{total_messages:,} сообщений     ·     '
-            f'{active_days}/{days} активных дней     ·     '
-            f'{round(average):,} в день',
+            '     ·     '.join(summary_parts),
             0.09, 0.83, color=muted, fontsize=10,
             font_family=font_name, font_options=font_options,
         )
 
         maximum = max(messages, default=0)
         positions = list(range(len(dates)))
+        peak_indices = [
+            index for index, count in enumerate(messages)
+            if maximum > 0 and count == maximum
+        ]
+        graph_line = None
+        graph_bars = []
         if settings.get('chart_type') == 'bar':
-            ax.bar(positions, messages, color=accent, edgecolor=background, linewidth=1.2, zorder=3)
+            graph_bars = ax.bar(
+                positions, messages, color=accent, edgecolor=background, linewidth=1.2, zorder=3
+            )
         else:
             ax.fill_between(positions, messages, color=fill, alpha=0.55, zorder=2)
-            ax.plot(
-                positions, messages, color=accent, linewidth=2.7,
+            graph_line = ax.plot(
+                positions, messages, color=accent, linewidth=2.3,
                 marker='o', markersize=5.5, markerfacecolor=accent,
                 markeredgecolor=background, markeredgewidth=1.5, zorder=4,
-            )
+            )[0]
             ax.scatter(
-                [positions[-1]], [messages[-1]], s=58,
+                [positions[-1]], [messages[-1]], s=30.25,
                 color=accent, edgecolors=background, linewidths=1.5, zorder=5,
             )
+            if peak_indices:
+                ax.scatter(
+                    [positions[index] for index in peak_indices],
+                    [messages[index] for index in peak_indices],
+                    s=180, color=accent, alpha=0.16, edgecolors='none',
+                    linewidths=0, zorder=4.5,
+                )
+                ax.scatter(
+                    [positions[index] for index in peak_indices],
+                    [messages[index] for index in peak_indices],
+                    s=80, color=accent, alpha=0.28, edgecolors='none',
+                    linewidths=0, zorder=4.6,
+                )
+                ax.scatter(
+                    [positions[index] for index in peak_indices],
+                    [messages[index] for index in peak_indices],
+                    s=30.25, color=accent, edgecolors=background,
+                    linewidths=1.5, zorder=5.1,
+                )
         ax.set_xlim(-0.25, max(len(dates) - 0.75, 0.25))
         ax.set_ylim(0, max(maximum * 1.22, 1))
+        ax.set_yticks(MaxNLocator(nbins=4, integer=True).tick_values(0, max(maximum, 1)))
+        axes_position = ax.get_position()
+        graph_background = create_graph_gradient_image(
+            gradient_start,
+            gradient_end,
+            round(fig.get_figwidth() * graph_dpi * axes_position.width),
+            round(fig.get_figheight() * graph_dpi * axes_position.height),
+        )
+        ax.imshow(
+            graph_background,
+            extent=(*ax.get_xlim(), *ax.get_ylim()),
+            origin='upper',
+            interpolation='nearest',
+            aspect='auto',
+            zorder=0,
+        )
         ax.yaxis.grid(True, color=fill, alpha=0.65, linewidth=0.8)
         ax.set_axisbelow(True)
         ax.tick_params(axis='y', colors=muted, labelsize=8, length=0, pad=8)
@@ -3776,48 +4976,88 @@ def create_graph(
             axis='x', colors=muted, labelsize=8, length=3, pad=8,
             top=False, bottom=True, direction='in',
         )
-        ax.set_yticks(MaxNLocator(nbins=4, integer=True).tick_values(0, max(maximum, 1)))
-        label_step = max(1, (len(dates) + 5) // 6)
-        date_label_indices = [
-            index for index in positions
-            if index % label_step == 0 or index == len(dates) - 1
-        ]
+        date_label_indices = sorted(set(range(0, len(dates), 3)) | set(peak_indices))
         ax.set_xticks(date_label_indices)
         ax.set_xticklabels([dates[index].strftime('%d.%m') for index in date_label_indices])
         for label in ax.get_xticklabels() + ax.get_yticklabels():
             label.set_fontfamily(font_name)
+        for index, label in zip(date_label_indices, ax.get_xticklabels()):
+            if index in peak_indices:
+                label.set_color(accent)
+                label.set_fontsize(9)
+                label.set_fontweight('bold')
         for spine in ax.spines.values():
             spine.set_visible(False)
+        annotations = []
         for index, count in enumerate(messages):
             if count > 0:
-                if settings.get('chart_type') == 'bar':
-                    offset, vertical_alignment = (0, 6), 'bottom'
-                else:
-                    if index > 0:
-                        rising = count >= messages[index - 1]
-                    elif index + 1 < len(messages):
-                        rising = messages[index + 1] >= count
-                    else:
-                        rising = True
-                    offset, vertical_alignment = (0, 6), 'bottom'
-                    if not rising:
-                        offset, vertical_alignment = (0, -6), 'top'
-                        steep_fall = (
-                            index + 1 < len(messages)
-                            and count - messages[index + 1] >= max(maximum * 0.2, 1)
-                        )
-                        if steep_fall:
-                            offset, vertical_alignment = (0, 6), 'bottom'
-                ax.annotate(
+                annotation = ax.annotate(
                     f'{count:,}',
                     (positions[index], count),
-                    xytext=offset, textcoords='offset points',
-                    ha='center', va=vertical_alignment, color=text_color,
-                    fontsize=7, fontweight='bold', fontfamily=font_name, zorder=6,
-                    bbox={'facecolor': panel, 'edgecolor': 'none', 'alpha': 0.9, 'pad': 0.2},
+                    xytext=(0, 8), textcoords='offset points',
+                    ha='center', va='bottom', color=text_color,
+                    fontsize=10 if count == maximum else 7,
+                    fontweight='bold', fontfamily=font_name, zorder=6,
                 )
+                annotations.append((index, count, annotation))
+        if annotations:
+            fig.canvas.draw()
+            renderer = fig.canvas.get_renderer()
+            axes_bbox = ax.get_window_extent(renderer)
+            line_path = (
+                graph_line.get_path().transformed(graph_line.get_transform())
+                if graph_line is not None
+                else None
+            )
+            bar_bboxes = [
+                bar.get_window_extent(renderer).padded(2)
+                for bar in graph_bars
+            ]
+            candidates = []
+            for offset in (7, 10, 13, 16, 20, 24, 28, 32):
+                candidates.append((0, offset, 'center', 'bottom'))
+                if graph_line is not None:
+                    candidates.append((0, -offset, 'center', 'top'))
+            for x_offset in (-12, -8, 8, 12):
+                for y_offset, vertical_alignment in (
+                    (10, 'bottom'), (-10, 'top'), (16, 'bottom'), (-16, 'top')
+                ):
+                    if y_offset > 0 or graph_line is not None:
+                        candidates.append((x_offset, y_offset, 'center', vertical_alignment))
+            placed_bboxes = []
+            for _, _, annotation in sorted(annotations, key=lambda item: (-item[1], item[0])):
+                placed = False
+                for check_other_labels in (True, False):
+                    for x_offset, y_offset, horizontal_alignment, vertical_alignment in candidates:
+                        annotation.set_position((x_offset, y_offset))
+                        annotation.set_ha(horizontal_alignment)
+                        annotation.set_va(vertical_alignment)
+                        label_bbox = annotation.get_window_extent(renderer).padded(2)
+                        if (
+                            label_bbox.x0 < axes_bbox.x0
+                            or label_bbox.x1 > axes_bbox.x1
+                            or label_bbox.y0 < axes_bbox.y0
+                            or label_bbox.y1 > axes_bbox.y1
+                            or (
+                                check_other_labels
+                                and any(label_bbox.overlaps(other) for other in placed_bboxes)
+                            )
+                            or any(label_bbox.overlaps(bar_bbox) for bar_bbox in bar_bboxes)
+                            or (
+                                line_path is not None
+                                and line_path.intersects_bbox(label_bbox, filled=False)
+                            )
+                        ):
+                            continue
+                        placed_bboxes.append(label_bbox)
+                        placed = True
+                        break
+                    if placed:
+                        break
+                if not placed:
+                    annotation.set_visible(False)
         buf = BytesIO()
-        fig.savefig(buf, format='png', dpi=120, facecolor=background)
+        fig.savefig(buf, format='png', dpi=graph_dpi, facecolor=background)
         buf.seek(0)
         return buf
     except Exception:
@@ -3836,23 +5076,47 @@ async def create_graph_async(
     user_data = dict(user_data)
     activity = user_data.get('activity')
     user_data['activity'] = dict(activity) if isinstance(activity, dict) else {}
-    graph_settings = copy.deepcopy(settings) if settings else get_activity_graph_settings(chat_id, uid)
-    try:
-        _initialize_graph_fonts()
-    except ImportError:
-        logger.exception("Шрифты Matplotlib недоступны для создания графика")
-        return None
-    graph_fonts = dict(GRAPH_FONT_OPTIONS)
-    async with GRAPH_RENDER_LOCK:
-        return await asyncio.to_thread(
-            create_graph,
-            user_data,
-            uid,
-            days,
-            graph_settings,
-            preview,
-            graph_fonts,
+    chat_total_messages = None
+    if not preview:
+        today = kaliningrad_now().date()
+        start = today - timedelta(days=days - 1)
+        chat_users = storage.load_chat_users(chat_id)
+        chat_total_messages = sum(
+            max(
+                0,
+                user.get('activity', {}).get(
+                    (start + timedelta(days=offset)).strftime('%Y-%m-%d'), {}
+                ).get('messages', 0),
+            )
+            for user in chat_users.values()
+            if isinstance(user, dict) and isinstance(user.get('activity', {}), dict)
+            for offset in range(days)
         )
+    graph_settings = copy.deepcopy(settings) if settings else get_activity_graph_settings(chat_id, uid)
+    waiting_message = await bot.send_message(chat_id, random.choice(GRAPH_WAIT_MESSAGES))
+    try:
+        try:
+            _initialize_graph_fonts()
+        except ImportError:
+            logger.exception("Шрифты Matplotlib недоступны для создания графика")
+            return None
+        graph_fonts = dict(GRAPH_FONT_OPTIONS)
+        async with GRAPH_RENDER_LOCK:
+            return await asyncio.to_thread(
+                create_graph,
+                user_data,
+                uid,
+                days,
+                graph_settings,
+                preview,
+                graph_fonts,
+                chat_total_messages,
+            )
+    finally:
+        try:
+            await waiting_message.delete()
+        except TelegramAPIError as exc:
+            logger.warning("Не удалось удалить сообщение ожидания графика: %s", exc)
 
 
 def get_user_status(uid: int, user_data: dict) -> str:
@@ -4702,7 +5966,7 @@ HELP_SECTIONS = {
              "  <code>!заявки off|on|admin</code> — выключить, автоодобрять или отправлять кнопки Telegram-админам (ранг 5+)\n\n"
              "🧩 <b>Защита чата</b>\n"
              "  <code>!капча on|off</code> — проверка новичков кнопкой; кик через 5 минут (ранг 5+)\n"
-             "  <code>!рейд on|off</code> — сохраняемый режим; авто при 6 входах за 10 секунд (ранг 5+)\n"
+             "  <code>!рейд on|off</code> — сразу кикать новых участников; авто при 10 входах за 5 секунд (ранг 5+)\n"
              "  <code>!закрыть 10м</code> / <code>!открыть</code> — заморозить чат и восстановить его разрешения (ранг 5+)\n"
              "  <code>!фильтр</code> — слова, типы сообщений, домены; <code>!каналы on|off</code> — скрывать сообщения каналов (ранг 5+)\n\n"
              "⚠️ <b>Предупреждения</b>\n"
@@ -4756,7 +6020,8 @@ HELP_SECTIONS = {
              "  <code>!статистика фраз</code> — частота использования\n\n"
              "👋 <b>Приветствие и прощание</b>\n"
              "  <code>!приветствие вкл/выкл</code>, <code>!приветствие текст ...</code> или <code>!приветствие картинка URL</code> — настроить приветствие (ранг 2+)\n"
-             "  <code>!прощание вкл/выкл</code> / <code>!прощание текст ...</code> / <code>!прощание картинка URL</code> — настроить прощание (ранг 2+)\n\n"
+             "  <code>!прощание вкл/выкл</code> / <code>!прощание текст ...</code> / <code>!прощание картинка URL</code> — настроить прощание (ранг 2+)\n"
+             "  В тексте доступны <code>{user}</code> (имя участника со ссылкой) и <code>{chat}</code> (название чата со ссылкой).\n\n"
              "📜 <b>Правила</b>\n"
              "  <code>!правила</code> — посмотреть правила\n"
              "  <code>!добавитьправило текст</code> — добавить правило (ранг 4+)\n"
@@ -4776,7 +6041,7 @@ HELP_SECTIONS = {
              "  <code>!украсть</code> — вместе с Валерой стащить конфеты у Паши: сначала 1–3, затем добыча растёт с каждой подряд успешной кражей до 10–50 🍬. Успех: кулдаун 24 часа; провал (15%): потеря 10% запаса (округление вверх), сброс серии и кулдаун 3 часа.\n"
              "  <code>!баланс</code> / <code>!конфеты</code> — посмотреть запас, серию и диапазон следующей добычи Валеры\n"
              "  <code>!мем</code> / <code>!мемер</code> / <code>!meme</code> / <code>!memer</code> — меню мема с текстом и демотиватора; первый поддерживает фото, GIF, MP4, стикеры и эмодзи\n"
-             "  Для MP4 можно выбрать GIF или видео с исходным звуком; демотиватор оформляется на чёрном фоне с подписью шрифтом Times New Roman.\n"
+             "  Для MP4 можно выбрать GIF или видео с исходным звуком; демотиватор можно создать из фото, изображения или GIF.\n"
              "  <code>!шиперим</code> — случайно выбрать пару из знакомых боту участников чата\n"
              "  <code>!моя статья</code> — получить случайную статью УК РФ в шуточном приговоре\n"
              "  <code>!валера</code> / <code>!валерка</code> / <code>!валерианыч</code> — меню функций Валеры"),
@@ -4959,14 +6224,14 @@ async def help_callback(call: CallbackQuery):
             owner_id = int(owner_id)
         except (AttributeError, ValueError):
             return await call.answer("❌ Эта кнопка справки устарела.", show_alert=True)
-        if call.from_user.id != owner_id:
+        if not callback_owner_matches(call, owner_id):
             return await call.answer("Эта справка открыта другим пользователем.", show_alert=True)
 
-        show_bot_admin = is_bot_superadmin(call.from_user.id)
+        show_bot_admin = is_bot_superadmin(owner_id)
         show_moderation = (
             show_bot_admin or (
                 call.message.chat.type == 'private'
-                or storage.get_user(call.message.chat.id, call.from_user.id).get('rank', 0) >= 1
+                or storage.get_user(call.message.chat.id, owner_id).get('rank', 0) >= 1
             )
         )
         
@@ -5275,8 +6540,7 @@ async def handle_wordle_guess(msg: Message, game: dict) -> bool:
         return False
 
     guess = msg.text.strip().lower()
-    player_name = f"@{msg.from_user.username}" if msg.from_user.username else msg.from_user.full_name
-    player_name = html.escape(player_name)
+    player_name = get_display_name(msg.chat.id, msg.from_user.id)
     success, response, updated_game = wordle.make_guess(
         msg.chat.id, msg.from_user.id, guess, player_name
     )
@@ -5300,13 +6564,31 @@ async def handle_wordle_guess(msg: Message, game: dict) -> bool:
         wordle.exit_chat_game(msg.chat.id)
 
     try:
-        await bot.edit_message_text(
+        image_bytes = await asyncio.to_thread(render_wordle_board, game)
+    except (ImportError, OSError, ValueError):
+        logger.exception("Не удалось обновить игровое поле Wordle в чате %s", game['chat_id'])
+        try:
+            await bot.edit_message_caption(
+                chat_id=game['chat_id'],
+                message_id=game['message_id'],
+                caption=response,
+            )
+        except TelegramAPIError as exc:
+            logger.error("Не удалось показать текстовый результат Wordle: %s", exc)
+        return True
+
+    media = InputMediaPhoto(
+        media=BufferedInputFile(image_bytes, 'wordle_board.png'),
+        caption=get_wordle_board_caption(game),
+    )
+    try:
+        await bot.edit_message_media(
             chat_id=game['chat_id'],
             message_id=game['message_id'],
-            text=response
+            media=media,
         )
-    except Exception as e:
-        logger.error(f"Ошибка редактирования сообщения Wordle: {e}")
+    except TelegramAPIError as exc:
+        logger.error("Ошибка обновления сообщения Wordle: %s", exc)
     return True
 
 
@@ -5318,6 +6600,7 @@ MEME_MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MEME_MAX_IMAGE_PIXELS = 12_000_000
 MEME_MAX_RENDER_DIMENSION = 1600
 MEME_MAX_ANIMATION_BYTES = 50 * 1024 * 1024
+MEME_MAX_DEMOTIVATOR_GIF_FRAMES = 240
 MEME_MAX_TEXT_LENGTH = 400
 meme_sessions: Dict[Tuple[int, int], dict] = {}
 MEME_RENDER_SEMAPHORE = asyncio.Semaphore(1)
@@ -5659,6 +6942,163 @@ def render_demotivator_image(image_data: bytes, caption: str) -> bytes:
     output = BytesIO()
     canvas.save(output, format='PNG')
     return output.getvalue()
+
+
+def render_animated_demotivator_gif(
+    animation_data: bytes,
+    caption: str,
+    source_format: str = 'gif',
+) -> bytes:
+    import math
+    import tempfile
+    from pathlib import Path
+    from PIL import Image
+
+    if len(animation_data) > MEME_MAX_ANIMATION_BYTES:
+        raise ValueError('Анимация слишком большая для обработки.')
+
+    frames = []
+    durations = []
+
+    def get_sampled_frame_indices(frame_count: int) -> List[int]:
+        sample_count = min(frame_count, MEME_MAX_DEMOTIVATOR_GIF_FRAMES)
+        if sample_count <= 1:
+            return [0]
+        return [
+            round(index * (frame_count - 1) / (sample_count - 1))
+            for index in range(sample_count)
+        ]
+
+    if source_format == 'gif':
+        with Image.open(BytesIO(animation_data)) as source:
+            if source.format != 'GIF':
+                raise ValueError('Для анимированного демотиватора нужен GIF-файл.')
+            if source.width * source.height > MEME_MAX_IMAGE_PIXELS:
+                raise ValueError('Кадры GIF слишком большие. Пришлите GIF меньшего размера.')
+            frame_count = int(getattr(source, 'n_frames', 1))
+            if frame_count > 2000:
+                raise ValueError('В GIF слишком много кадров для обработки.')
+            if source.width * source.height * frame_count > 250_000_000:
+                raise ValueError('GIF слишком длинный или большой для обработки.')
+
+            sampled_indices = set(get_sampled_frame_indices(frame_count))
+            skipped_duration = 0
+            for frame_index in range(frame_count):
+                source.seek(frame_index)
+                frame_duration = max(20, int(source.info.get('duration', 100) or 100))
+                if frame_index not in sampled_indices:
+                    skipped_duration += frame_duration
+                    continue
+
+                if durations:
+                    durations[-1] += skipped_duration
+                skipped_duration = 0
+
+                frame = source.convert('RGB')
+                frame.thumbnail((512, 512), Image.Resampling.LANCZOS)
+                frame_data = BytesIO()
+                frame.save(frame_data, format='PNG')
+                rendered_data = render_demotivator_image(frame_data.getvalue(), caption)
+                with Image.open(BytesIO(rendered_data)) as rendered:
+                    rendered_frame = rendered.convert('RGB')
+                    rendered_frame.thumbnail((512, 512), Image.Resampling.LANCZOS)
+                    frames.append(rendered_frame.copy())
+                durations.append(frame_duration)
+
+            if skipped_duration and durations:
+                durations[-1] += skipped_duration
+    elif source_format == 'mp4':
+        try:
+            import imageio_ffmpeg
+        except ImportError as exc:
+            raise RuntimeError(
+                'Для обработки GIF-анимации установите зависимости из '
+                'requirements-meme-animation.txt.'
+            ) from exc
+
+        with tempfile.TemporaryDirectory(prefix='demotivator_gif_') as temp_dir:
+            input_path = Path(temp_dir) / 'source.mp4'
+            input_path.write_bytes(animation_data)
+            reader = imageio_ffmpeg.read_frames(
+                str(input_path), pix_fmt='rgba', bits_per_pixel=32,
+            )
+            try:
+                metadata = next(reader)
+                source_width, source_height = metadata['size']
+                if source_width * source_height > MEME_MAX_IMAGE_PIXELS:
+                    raise ValueError('Кадры анимации слишком большие.')
+                source_fps = max(1.0, float(metadata.get('fps') or 20))
+                duration = max(0.05, float(metadata.get('duration') or 3.0))
+                frame_count = max(1, math.ceil(duration * 20))
+                if frame_count > 2000 or source_width * source_height * frame_count > 250_000_000:
+                    raise ValueError('Анимация слишком длинная или большая для обработки.')
+
+                sampled_indices = get_sampled_frame_indices(frame_count)
+                current_source_index = 0
+                current_frame = next(reader)
+                for sample_index, frame_index in enumerate(sampled_indices):
+                    source_index = int(frame_index * source_fps / 20)
+                    while current_source_index < source_index:
+                        current_frame = next(reader)
+                        current_source_index += 1
+                    frame = Image.frombytes(
+                        'RGBA', (source_width, source_height), current_frame,
+                    ).convert('RGB')
+                    frame.thumbnail((512, 512), Image.Resampling.LANCZOS)
+                    frame_data = BytesIO()
+                    frame.save(frame_data, format='PNG')
+                    rendered_data = render_demotivator_image(frame_data.getvalue(), caption)
+                    with Image.open(BytesIO(rendered_data)) as rendered:
+                        rendered_frame = rendered.convert('RGB')
+                        rendered_frame.thumbnail((512, 512), Image.Resampling.LANCZOS)
+                        frames.append(rendered_frame.copy())
+                    next_index = (
+                        sampled_indices[sample_index + 1]
+                        if sample_index + 1 < len(sampled_indices)
+                        else frame_count
+                    )
+                    durations.append(
+                        max(20, round((next_index - frame_index) * 50))
+                    )
+            except StopIteration:
+                if not frames:
+                    raise ValueError('Не удалось прочитать кадры анимации.')
+            finally:
+                reader.close()
+    else:
+        raise ValueError('Для демотиватора поддерживаются только GIF-анимации.')
+
+    if not frames:
+        raise ValueError('В GIF не найдено кадров для обработки.')
+
+    for max_dimension in (512, 384, 256, 192):
+        encoded_frames = []
+        for frame in frames:
+            scale = min(1.0, max_dimension / max(frame.size))
+            size = (
+                max(1, round(frame.width * scale)),
+                max(1, round(frame.height * scale)),
+            )
+            encoded_frames.append(
+                frame.resize(size, Image.Resampling.LANCZOS)
+                if frame.size != size else frame
+            )
+
+        output = BytesIO()
+        encoded_frames[0].save(
+            output,
+            format='GIF',
+            save_all=True,
+            append_images=encoded_frames[1:],
+            duration=durations,
+            loop=0,
+            disposal=2,
+            optimize=True,
+        )
+        result = output.getvalue()
+        if len(result) <= MEME_MAX_ANIMATION_BYTES:
+            return result
+    raise ValueError('Готовый GIF-демотиватор превышает лимит в 50 МБ.')
 
 
 def render_meme_sticker(image_data: bytes, top_text: str, bottom_text: str) -> bytes:
@@ -6095,31 +7535,33 @@ def _get_message_image(message: Optional[Message]):
     return None
 
 
-def _get_message_animation(message: Optional[Message]) -> Optional[Tuple[Any, str]]:
+def _get_message_animation(
+    message: Optional[Message],
+) -> Optional[Tuple[Any, str, str]]:
     if not message:
         return None
 
     media_items = (
-        (getattr(message, 'animation', None), 'mp4'),
-        (getattr(message, 'video', None), 'mp4'),
-        (message.document, None),
+        (getattr(message, 'animation', None), 'mp4', 'animation'),
+        (getattr(message, 'video', None), 'mp4', 'video'),
+        (message.document, None, 'document'),
     )
-    for media, default_format in media_items:
+    for media, default_format, media_type in media_items:
         if not media:
             continue
         filename = str(getattr(media, 'file_name', '') or '')
         suffix = Path(filename).suffix.casefold()
         mime_type = str(getattr(media, 'mime_type', '') or '').casefold()
         if suffix == '.gif' or mime_type == 'image/gif':
-            return media, 'gif'
+            return media, 'gif', 'gif'
         if suffix == '.mp4' or mime_type == 'video/mp4':
-            return media, 'mp4'
+            return media, 'mp4', media_type
         if suffix == '.webm' or mime_type == 'video/webm':
-            return media, 'webm'
+            return media, 'webm', media_type
         if default_format and (
             mime_type.startswith('video/') or not mime_type
         ):
-            return media, default_format
+            return media, default_format, media_type
     return None
 
 
@@ -6135,7 +7577,7 @@ async def _ask_for_meme_photo(
     if style == 'demotivator':
         prompt_text = (
             '🖼️ <b>Демотиватор — шаг 1 из 2</b>\n\n'
-            'Ответьте на это сообщение обычной фотографией или изображением.'
+            'Ответьте на это сообщение фотографией, изображением или GIF.'
         )
     else:
         prompt_text = (
@@ -6315,11 +7757,36 @@ async def _create_meme_for_message(
     output_as_animation: Optional[str] = None,
     source_format: str = 'webm',
     demotivator_caption: Optional[str] = None,
+    demotivator_animation: bool = False,
+    demotivator_source_format: str = 'gif',
 ) -> bool:
     try:
         downloaded = await bot.download(file_id)
         image_data = downloaded.getvalue() if hasattr(downloaded, 'getvalue') else downloaded.read()
-        if output_as_animation:
+        if demotivator_animation:
+            if demotivator_caption is None:
+                raise ValueError('Для GIF-демотиватора нужна подпись.')
+            progress_message = await message.answer(
+                '⏳ <b>Создаю GIF-демотиватор…</b>\nОбрабатываю кадры, это может занять немного времени.'
+            )
+            try:
+                async with MEME_RENDER_SEMAPHORE:
+                    meme_data = await asyncio.to_thread(
+                        render_animated_demotivator_gif,
+                        image_data,
+                        demotivator_caption,
+                        demotivator_source_format,
+                    )
+                await message.answer_animation(
+                    BufferedInputFile(meme_data, filename='demotivator.gif'),
+                    caption='🖼️ <b>Анимированный демотиватор готов.</b>',
+                )
+            finally:
+                try:
+                    await progress_message.delete()
+                except TelegramAPIError as exc:
+                    logger.warning('Не удалось удалить сообщение ожидания демотиватора: %s', exc)
+        elif output_as_animation:
             if len(image_data) > MEME_MAX_ANIMATION_BYTES:
                 raise ValueError('Анимация слишком большая. Максимальный размер — 50 МБ.')
             async with MEME_RENDER_SEMAPHORE:
@@ -6433,7 +7900,17 @@ async def _show_meme_menu(
     style_buttons = [
         InlineKeyboardButton(text='🖼️ Мем с текстом', callback_data=f'meme_classic_{user_id}'),
     ]
-    if not selected_media or not selected_media.get('source_animated'):
+    if not selected_media or (
+        selected_media.get('source_type') != 'sticker'
+        and (
+            not selected_media.get('source_animated')
+            or selected_media.get('source_format') == 'gif'
+            or (
+                selected_media.get('source_type') == 'animation'
+                and selected_media.get('source_format') == 'mp4'
+            )
+        )
+    ):
         style_buttons.append(
             InlineKeyboardButton(text='🖼️ Демотиватор', callback_data=f'meme_demotivator_{user_id}')
         )
@@ -6444,7 +7921,7 @@ async def _show_meme_menu(
     menu = await message.answer(
         '🎨 <b>МЕМ-МЕНЮ</b>\n'
         'Выберите стиль. Для мема с текстом доступны фото, GIF, MP4 и стикеры; '
-        'демотиватор создаётся из фото или изображения.',
+        'демотиватор создаётся из фото, изображения или GIF.',
         reply_markup=keyboard,
     )
     if selected_media:
@@ -6467,7 +7944,7 @@ async def cmd_meme(msg: Message, args: str = '', cmd_name: str = 'мем'):
     top_text, bottom_text = _split_meme_text(args)
     reply_animation = _get_message_animation(msg.reply_to_message)
     if reply_animation:
-        media, source_format = reply_animation
+        media, source_format, source_type = reply_animation
         if media.file_size and media.file_size > MEME_MAX_ANIMATION_BYTES:
             await msg.answer('⚠️ <b>Анимация слишком большая</b>\nМаксимальный размер — 50 МБ.')
             return
@@ -6487,7 +7964,7 @@ async def cmd_meme(msg: Message, args: str = '', cmd_name: str = 'мем'):
                 owner_id,
                 selected_media={
                     'file_id': media.file_id,
-                    'source_type': 'animation',
+                    'source_type': source_type,
                     'source_animated': True,
                     'source_format': source_format,
                 },
@@ -6554,7 +8031,7 @@ async def meme_callback(call: CallbackQuery):
         await call.answer('Эта кнопка больше не действует.', show_alert=True)
         return
 
-    if call.from_user.id != owner_id:
+    if not callback_owner_matches(call, owner_id):
         await call.answer('Эту кнопку нажал другой пользователь.', show_alert=True)
         return
 
@@ -6631,8 +8108,21 @@ async def meme_callback(call: CallbackQuery):
     session = _get_meme_session(call.message.chat.id, owner_id)
     if session and session.get('step') == 'await_style':
         style = 'demotivator' if action == 'meme_demotivator' else 'classic'
-        if style == 'demotivator' and session.get('source_animated'):
-            await call.answer('Демотиватор поддерживает только статичные изображения.', show_alert=True)
+        if style == 'demotivator' and (
+            session.get('source_type') == 'sticker'
+            or (
+                session.get('source_animated')
+                and session.get('source_format') != 'gif'
+                and not (
+                    session.get('source_type') == 'animation'
+                    and session.get('source_format') == 'mp4'
+                )
+            )
+        ):
+            await call.answer(
+                'Демотиватор поддерживает фото, изображения и GIF.',
+                show_alert=True,
+            )
             return
         await _ask_for_meme_text(
             call.message,
@@ -6664,6 +8154,7 @@ async def _handle_meme_animation_message(
     msg: Message,
     media: Any,
     source_format: str,
+    source_type: str,
 ):
     if media.file_size and media.file_size > MEME_MAX_ANIMATION_BYTES:
         await msg.answer('⚠️ <b>Анимация слишком большая</b>\nМаксимальный размер — 50 МБ.')
@@ -6713,7 +8204,34 @@ async def _handle_meme_animation_message(
         return
 
     if session.get('style') == 'demotivator':
-        await msg.answer('Для демотиватора нужна статичная фотография или изображение, не анимация.')
+        is_gif_source = (
+            source_format == 'gif'
+            or source_type == 'animation' and source_format == 'mp4'
+        )
+        if not is_gif_source:
+            await msg.answer('Для демотиватора поддерживаются только фото, изображения и GIF.')
+            return
+        if msg.caption and msg.caption.strip():
+            if await _create_meme_for_message(
+                msg,
+                media.file_id,
+                '',
+                '',
+                demotivator_caption=msg.caption.strip(),
+                demotivator_animation=True,
+                demotivator_source_format=source_format,
+            ):
+                meme_sessions.pop(key, None)
+            return
+        await _ask_for_meme_text(
+            msg,
+            msg.from_user.id,
+            media.file_id,
+            source_animated=True,
+            source_format=source_format,
+            style='demotivator',
+            source_type=source_type,
+        )
         return
 
     top_text = session.get('top_text', '')
@@ -6744,8 +8262,8 @@ async def meme_photo_handler(msg: Message):
         return
     animation = _get_message_animation(msg)
     if animation:
-        media, source_format = animation
-        await _handle_meme_animation_message(msg, media, source_format)
+        media, source_format, source_type = animation
+        await _handle_meme_animation_message(msg, media, source_format, source_type)
         return
 
     image_file = _get_message_image(msg)
@@ -6841,6 +8359,17 @@ async def handle_meme_text(msg: Message) -> bool:
             '',
             '',
             demotivator_caption=text,
+            demotivator_animation=(
+                session.get('source_animated')
+                and (
+                    session.get('source_format') == 'gif'
+                    or (
+                        session.get('source_type') == 'animation'
+                        and session.get('source_format') == 'mp4'
+                    )
+                )
+            ),
+            demotivator_source_format=session.get('source_format', 'gif'),
         ):
             meme_sessions.pop(_meme_session_key(msg.chat.id, msg.from_user.id), None)
         return True
@@ -6908,6 +8437,367 @@ async def sticker_reputation_handler(msg: Message):
         await give_reputation(msg, remove=True)
     elif is_reputation_message(emoji):
         await give_reputation(msg)
+
+
+YOUTUBE_VIDEO_ID_RE = re.compile(r'^[A-Za-z0-9_-]{11}$')
+YOUTUBE_VIDEO_DOWNLOAD_STATUSES = (
+    'Скачиваю видео...',
+    'Загружаю видеоролик...',
+    'Подготавливаю видео к отправке...',
+    'Забираю ролик с YouTube...',
+    'Переношу видео на сервер...',
+    'Собираю видеопоток...',
+    'Обрабатываю выбранное качество...',
+    'Видео уже скачивается...',
+    'Секунду, загружаю ролик...',
+    'Готовлю видеофайл...',
+)
+YOUTUBE_AUDIO_DOWNLOAD_STATUSES = (
+    'Скачиваю аудио...',
+    'Загружаю MP3...',
+    'Конвертирую звук в MP3...',
+    'Подготавливаю аудио...',
+    'Извлекаю звуковую дорожку...',
+    'Обрабатываю аудиофайл...',
+    'Сохраняю музыку в MP3...',
+    'Аудио уже скачивается...',
+    'Секунду, готовлю MP3...',
+    'Готовлю аудиофайл к отправке...',
+)
+YOUTUBE_DOWNLOADS: Dict[str, dict] = {}
+YOUTUBE_DOWNLOAD_TTL = 60 * 60
+YOUTUBE_MAX_UPLOAD_BYTES = 49 * 1024 * 1024
+
+
+def _youtube_available_qualities(info: dict) -> List[int]:
+    qualities = set()
+    formats = info.get('formats')
+    if isinstance(formats, list):
+        for video_format in formats:
+            if not isinstance(video_format, dict) or video_format.get('vcodec') == 'none':
+                continue
+            height = video_format.get('height')
+            if isinstance(height, int) and height > 0:
+                qualities.add(height)
+
+    if not qualities:
+        height = info.get('height')
+        if isinstance(height, int) and height > 0:
+            qualities.add(height)
+    return sorted(qualities, reverse=True)
+
+
+def _youtube_video_id_from_url(text: str, validate: bool = True) -> Optional[str]:
+    if not text or text != text.strip() or any(character.isspace() for character in text):
+        return None
+
+    url = text if re.match(r'^https?://', text, flags=re.IGNORECASE) else f'https://{text}'
+    try:
+        parsed = urlsplit(url)
+        hostname = (parsed.hostname or '').lower()
+        if parsed.scheme.lower() not in {'http', 'https'} or parsed.username or parsed.password:
+            return None
+    except ValueError:
+        return None
+
+    if hostname == 'youtu.be':
+        video_id = parsed.path.strip('/').split('/', 1)[0]
+    elif hostname in {'youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com'}:
+        if parsed.path == '/watch':
+            video_id = parse_qs(parsed.query).get('v', [''])[0]
+        else:
+            path_parts = parsed.path.strip('/').split('/')
+            video_id = path_parts[1] if len(path_parts) == 2 and path_parts[0] in {
+                'shorts', 'embed', 'live',
+            } else ''
+    else:
+        return None
+
+    if not video_id or (validate and not YOUTUBE_VIDEO_ID_RE.fullmatch(video_id)):
+        return None
+    return video_id
+
+
+def _youtube_ffmpeg_location() -> str:
+    ffmpeg_path = shutil.which('ffmpeg')
+    if ffmpeg_path:
+        return str(Path(ffmpeg_path).resolve().parent)
+    import imageio_ffmpeg
+    return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+def _youtube_extract_info(url: str) -> dict:
+    import yt_dlp
+
+    options = {
+        'quiet': True,
+        'no_warnings': True,
+        'noplaylist': True,
+        'socket_timeout': 20,
+        'retries': 1,
+    }
+    with yt_dlp.YoutubeDL(options) as downloader:
+        info = downloader.extract_info(url, download=False)
+    if not isinstance(info, dict) or info.get('_type') in {'playlist', 'multi_video'}:
+        raise yt_dlp.utils.DownloadError('URL не является одиночным видео')
+    return info
+
+
+def _youtube_download_file(url: str, output_dir: str, kind: str, quality: int) -> Path:
+    import yt_dlp
+
+    options = {
+        'quiet': True,
+        'no_warnings': True,
+        'noplaylist': True,
+        'socket_timeout': 30,
+        'retries': 2,
+        'outtmpl': str(Path(output_dir) / '%(id)s.%(ext)s'),
+        'ffmpeg_location': _youtube_ffmpeg_location(),
+    }
+    if kind == 'audio':
+        options.update({
+            'format': 'bestaudio/best',
+            'postprocessors': [{
+                'key': 'FFmpegExtractAudio',
+                'preferredcodec': 'mp3',
+                'preferredquality': '192',
+            }],
+        })
+    else:
+        format_selector = (
+            f'bestvideo[height<={quality}][ext=mp4]+bestaudio[ext=m4a]/'
+            f'best[height<={quality}][ext=mp4]/'
+            f'bestvideo[height<={quality}]+bestaudio/best[height<={quality}]'
+        )
+        options.update({
+            'format': format_selector,
+            'merge_output_format': 'mp4',
+            'postprocessors': [{
+                'key': 'FFmpegVideoRemuxer',
+                'preferedformat': 'mp4',
+            }],
+        })
+
+    with yt_dlp.YoutubeDL(options) as downloader:
+        downloader.download([url])
+
+    output_path = Path(output_dir)
+    expected_suffix = '.mp3' if kind == 'audio' else None
+    files = [
+        path for path in output_path.iterdir()
+        if path.is_file()
+        and not path.name.endswith(('.part', '.ytdl'))
+        and (expected_suffix is None or path.suffix.lower() == expected_suffix)
+    ]
+    if not files:
+        raise yt_dlp.utils.DownloadError('Загруженный файл не найден')
+    return max(files, key=lambda path: path.stat().st_size)
+
+
+def _youtube_safe_filename(title: str, suffix: str) -> str:
+    safe_title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', title).strip(' .')[:80]
+    return f'{safe_title or "youtube"}{suffix}'
+
+
+def _youtube_keyboard(token: str, qualities: List[int]) -> InlineKeyboardMarkup:
+    rows = []
+    for index in range(0, len(qualities), 2):
+        row = [
+            InlineKeyboardButton(
+                text=f'{height}p',
+                callback_data=f'yt:v:{token}:{height}',
+            )
+            for height in qualities[index:index + 2]
+        ]
+        rows.append(row)
+    rows.append([InlineKeyboardButton(text='🎵 MP3', callback_data=f'yt:a:{token}')])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.message(lambda message: bool(
+    message.text and _youtube_video_id_from_url(message.text, validate=False)
+))
+async def youtube_link_handler(msg: Message):
+    if not msg.text or not msg.from_user or msg.from_user.is_bot:
+        return
+    if not _youtube_video_id_from_url(msg.text):
+        return
+
+    video_url = (
+        msg.text
+        if re.match(r'^https?://', msg.text, flags=re.IGNORECASE)
+        else f'https://{msg.text}'
+    )
+    try:
+        import yt_dlp
+    except ImportError:
+        logger.error('Для загрузки видео установите зависимости из requirements-youtube.txt')
+        return
+
+    try:
+        info = await asyncio.to_thread(_youtube_extract_info, video_url)
+    except (yt_dlp.utils.DownloadError, OSError, TimeoutError, ValueError) as error:
+        logger.info('Не удалось проверить YouTube-ссылку: %s', error)
+        return
+
+    title = str(info.get('title') or 'Без названия')
+    qualities = _youtube_available_qualities(info)
+    token = uuid.uuid4().hex[:12]
+    preview_text = f'🎦 <b>{html.escape(title[:900], quote=False)}</b>'
+    keyboard = _youtube_keyboard(token, qualities)
+    now = time.time()
+    for old_token, old_request in list(YOUTUBE_DOWNLOADS.items()):
+        if not old_request.get('busy') and now - old_request['created_at'] > YOUTUBE_DOWNLOAD_TTL:
+            YOUTUBE_DOWNLOADS.pop(old_token, None)
+    request_data = {
+        'url': video_url,
+        'title': title,
+        'chat_id': msg.chat.id,
+        'user_id': msg.from_user.id,
+        'created_at': now,
+        'busy': False,
+        'qualities': qualities,
+    }
+
+    YOUTUBE_DOWNLOADS[token] = request_data
+    try:
+        thumbnail = info.get('thumbnail')
+        if thumbnail:
+            preview = await msg.answer_photo(
+                thumbnail,
+                caption=preview_text,
+                reply_markup=keyboard,
+            )
+            request_data['is_photo'] = True
+        else:
+            preview = await msg.answer(preview_text, reply_markup=keyboard)
+            request_data['is_photo'] = False
+        request_data['message_id'] = preview.message_id
+    except TelegramAPIError:
+        YOUTUBE_DOWNLOADS.pop(token, None)
+        raise
+
+    try:
+        await msg.delete()
+    except TelegramAPIError as error:
+        logger.info('Не удалось удалить сообщение с YouTube-ссылкой: %s', error)
+
+
+@router.callback_query(F.data.startswith('yt:'))
+async def youtube_download_callback(call: CallbackQuery):
+    if not call.data or not isinstance(call.message, Message):
+        await call.answer()
+        return
+
+    parts = call.data.split(':')
+    if len(parts) not in {3, 4} or parts[1] not in {'a', 'v'}:
+        await call.answer()
+        return
+
+    kind, token = parts[1], parts[2]
+    request_data = YOUTUBE_DOWNLOADS.get(token)
+    if (
+        not request_data
+        or time.time() - request_data['created_at'] > YOUTUBE_DOWNLOAD_TTL
+        or call.message.chat.id != request_data['chat_id']
+        or call.message.message_id != request_data.get('message_id')
+    ):
+        YOUTUBE_DOWNLOADS.pop(token, None)
+        await call.answer('Эта ссылка уже недоступна.', show_alert=True)
+        return
+    if call.from_user.id != request_data['user_id']:
+        await call.answer('Эта кнопка доступна только тому, кто отправил ссылку.', show_alert=True)
+        return
+    if request_data['busy']:
+        await call.answer('Загрузка уже выполняется.')
+        return
+    try:
+        import yt_dlp
+    except ImportError:
+        logger.error('Для загрузки видео установите зависимости из requirements-youtube.txt')
+        await call.answer('Загрузка сейчас недоступна.', show_alert=True)
+        return
+
+    quality = 0
+    if kind == 'v':
+        if len(parts) != 4:
+            await call.answer()
+            return
+        try:
+            quality = int(parts[3])
+        except ValueError:
+            await call.answer()
+            return
+        if quality not in request_data['qualities']:
+            await call.answer()
+            return
+    elif len(parts) != 3:
+        await call.answer()
+        return
+
+    request_data['busy'] = True
+    await call.answer()
+    progress_text = random.choice(
+        YOUTUBE_AUDIO_DOWNLOAD_STATUSES if kind == 'a' else YOUTUBE_VIDEO_DOWNLOAD_STATUSES
+    )
+
+    try:
+        if request_data.get('is_photo'):
+            await call.message.edit_caption(caption=progress_text, reply_markup=None)
+        else:
+            await call.message.edit_text(progress_text, reply_markup=None)
+
+        with tempfile.TemporaryDirectory(prefix='youtube_download_') as temp_dir:
+            output_path = await asyncio.to_thread(
+                _youtube_download_file,
+                request_data['url'],
+                temp_dir,
+                'audio' if kind == 'a' else 'video',
+                quality,
+            )
+            file_size = output_path.stat().st_size
+            if file_size > YOUTUBE_MAX_UPLOAD_BYTES:
+                raise ValueError('Файл превышает лимит Telegram в 49 МБ.')
+
+            suffix = '.mp3' if kind == 'a' else output_path.suffix.lower()
+            filename = _youtube_safe_filename(request_data['title'], suffix)
+            upload = FSInputFile(str(output_path), filename=filename)
+            if kind == 'a':
+                await bot.send_audio(
+                    request_data['chat_id'],
+                    upload,
+                    title=request_data['title'][:64],
+                )
+            else:
+                await bot.send_video(
+                    request_data['chat_id'],
+                    upload,
+                    supports_streaming=True,
+                )
+
+        finished_text = '✅ Аудио отправлено.' if kind == 'a' else '✅ Видео отправлено.'
+        if request_data.get('is_photo'):
+            await call.message.edit_caption(caption=finished_text)
+        else:
+            await call.message.edit_text(finished_text)
+    except (yt_dlp.utils.DownloadError, ValueError, OSError, TimeoutError) as error:
+        logger.warning('Не удалось подготовить YouTube-файл: %s', error)
+        failure_text = '❌ Не удалось скачать файл. Попробуйте выбрать другое качество.'
+        if request_data.get('is_photo'):
+            await call.message.edit_caption(caption=failure_text)
+        else:
+            await call.message.edit_text(failure_text)
+    except TelegramAPIError:
+        logger.exception('Telegram не смог отправить скачанный YouTube-файл')
+        failure_text = '❌ Не удалось отправить файл в Telegram.'
+        if request_data.get('is_photo'):
+            await call.message.edit_caption(caption=failure_text)
+        else:
+            await call.message.edit_text(failure_text)
+    finally:
+        request_data['busy'] = False
+        YOUTUBE_DOWNLOADS.pop(token, None)
 
 
 @router.message(F.text)
@@ -7618,7 +9508,7 @@ async def birthday_callback(call: CallbackQuery):
     except ValueError:
         await call.answer('Эта кнопка больше не действует.', show_alert=True)
         return
-    if call.from_user.id != owner_id:
+    if not callback_owner_matches(call, owner_id):
         await call.answer('Эта настройка открыта другим пользователем.', show_alert=True)
         return
 
@@ -7923,39 +9813,43 @@ async def activity_graph_theme_callback(call: CallbackQuery):
     if len(parts) < 3:
         return await call.answer('Некорректная настройка темы.', show_alert=True)
 
-    action, owner_id = parts[1], parts[2]
-    if not owner_id.isdigit() or int(owner_id) != call.from_user.id:
+    action = parts[1]
+    try:
+        owner_id = int(parts[2])
+    except ValueError:
+        return await call.answer('Некорректная настройка темы.', show_alert=True)
+    if not callback_owner_matches(call, owner_id):
         return await call.answer('Эти настройки открыты другим пользователем.', show_alert=True)
 
     chat_id = call.message.chat.id
-    user = storage.get_user(chat_id, call.from_user.id, use_cache=False)
+    user = storage.get_user(chat_id, owner_id, use_cache=False)
     if action == 'mode' and len(parts) == 4 and parts[3] in ('light', 'dark'):
         mode = parts[3]
         current_theme = user.get('activity_graph_theme', 'dark_default')
         await call.message.edit_text(
             f"🎨 Выберите тему для {'светлого' if mode == 'light' else 'тёмного'} оформления:",
-            reply_markup=activity_graph_theme_keyboard(call.from_user.id, mode, current_theme),
+            reply_markup=activity_graph_theme_keyboard(owner_id, mode, current_theme),
         )
     elif action == 'back' and len(parts) == 3:
         current_theme = user.get('activity_graph_theme', 'dark_default')
         current_name = ACTIVITY_GRAPH_THEME_NAMES.get(current_theme, 'Стандартная')
         await call.message.edit_text(
             f"🎨 <b>Тема графика активности</b>\nТекущая тема: <b>{current_name}</b>\n\nВыберите светлую или тёмную палитру:",
-            reply_markup=activity_graph_theme_keyboard(call.from_user.id),
+            reply_markup=activity_graph_theme_keyboard(owner_id),
         )
     elif action == 'set' and len(parts) == 4 and parts[3] in ACTIVITY_GRAPH_THEMES:
         theme_id = parts[3]
         user['activity_graph_theme'] = theme_id
-        preset_data = get_activity_graph_preset_data(call.from_user.id)
+        preset_data = get_activity_graph_preset_data(owner_id)
         preset_data['active_global'] = None
         preset_data['active_chats'] = {}
-        storage.invalidate_user_cache(chat_id, call.from_user.id)
+        storage.invalidate_user_cache(chat_id, owner_id)
         storage.mark_dirty()
         await storage.save()
         mode = ACTIVITY_GRAPH_THEMES[theme_id][1]
         await call.message.edit_text(
             f"✅ Тема графика сохранена: <b>{ACTIVITY_GRAPH_THEME_NAMES[theme_id]}</b>.",
-            reply_markup=activity_graph_theme_keyboard(call.from_user.id, mode, theme_id),
+            reply_markup=activity_graph_theme_keyboard(owner_id, mode, theme_id),
         )
         return await call.answer('Тема сохранена')
     else:
@@ -8261,10 +10155,10 @@ async def cmd_activity_graph_theme(msg: Message, cmd_name: str = 'тема гр�
 @router.callback_query(F.data.startswith('graphwiz:'))
 async def activity_graph_wizard_callback(call: CallbackQuery):
     parts = call.data.split(':')
-    if len(parts) < 3 or not parts[2].isdigit():
+    if len(parts) < 3 or not re.fullmatch(r'-?\d+', parts[2]):
         return await call.answer('Некорректная настройка графика.', show_alert=True)
     action, uid = parts[1], int(parts[2])
-    if uid != call.from_user.id:
+    if not callback_owner_matches(call, uid):
         return await call.answer('Эти настройки открыты другим пользователем.', show_alert=True)
 
     chat_id = call.message.chat.id
@@ -9503,7 +11397,8 @@ async def cmd_captcha(msg: Message, args: str = '', cmd_name: str = 'капча'
         raid = settings.get('raid_mode', False)
         return await msg.answer(
             f"🧩 Капча: <b>{'включена' if enabled else 'выключена'}</b>; "
-            f"режим рейда: <b>{'включён' if raid else 'выключен'}</b>."
+            f"режим рейда: <b>{'включён' if raid else 'выключен'}</b> "
+            "(в рейде новые участники кикаются сразу)."
         )
     if mode not in {'on', 'off'}:
         return await msg.answer("❌ Используйте <code>!капча on</code> или <code>!капча off</code>.")
@@ -9526,7 +11421,7 @@ async def cmd_raid_mode(msg: Message, args: str = '', cmd_name: str = 'рейд'
         enabled = settings.get('raid_mode', False)
         return await msg.answer(
             f"🚨 Режим рейда <b>{'включён' if enabled else 'выключен'}</b>. "
-            "В режиме рейда для новых участников действует капча."
+            "В режиме рейда новые участники сразу удаляются из чата без постоянной блокировки."
         )
     if mode not in {'on', 'off'}:
         return await msg.answer("❌ Используйте <code>!рейд on</code> или <code>!рейд off</code>.")
@@ -9538,7 +11433,11 @@ async def cmd_raid_mode(msg: Message, args: str = '', cmd_name: str = 'рейд'
     await storage.save()
     await msg.answer(
         f"✅ Режим рейда {'включён' if mode == 'on' else 'выключен'}. "
-        "При включении новые участники должны пройти капчу."
+        + (
+            "Новые участники будут сразу удаляться из чата без постоянной блокировки."
+            if mode == 'on'
+            else "Новые участники больше не будут автоматически удаляться."
+        )
     )
 
 
@@ -12125,7 +14024,7 @@ async def divorce_callback(call: CallbackQuery):
     action = parts[1]
     user_id = int(parts[2])
 
-    if call.from_user.id != user_id:
+    if not callback_owner_matches(call, user_id):
         await call.answer("❌ Это не ваша кнопка!", show_alert=True)
         return
 
@@ -12390,6 +14289,30 @@ async def cmd_phrase_show(msg: Message, cmd_name: str = 'показать фра
 
 
 # ==================== Приветствия ====================
+
+async def _chat_template_value(chat: Chat) -> str:
+    title = html.escape(str(chat.title or chat.username or "Чат"), quote=False)
+    link = f"https://t.me/{chat.username}" if chat.username else None
+    if not link:
+        link = getattr(chat, 'invite_link', None)
+    if not link:
+        try:
+            full_chat = await bot.get_chat(chat.id)
+            link = full_chat.invite_link
+        except TelegramAPIError as exc:
+            logger.warning("Не удалось получить ссылку-приглашение для чата %s: %s", chat.id, exc)
+    if link:
+        return f'<a href="{html.escape(str(link), quote=True)}">{title}</a>'
+    return title
+
+
+async def _render_member_template(text: str, chat: Chat, user: User) -> str:
+    user_value = mention(chat.id, user)
+    if '{chat}' in text:
+        chat_value = await _chat_template_value(chat)
+        text = text.replace('{chat}', chat_value)
+    return text.replace('{user}', user_value).replace('{name}', user_value).replace('{имя}', user_value)
+
 
 async def cmd_welcome(msg: Message, cmd_name: str = 'приветствие'):
     if not check_access(msg.from_user.id, msg.chat.id, cmd_name, 2):
@@ -12751,12 +14674,14 @@ async def cmd_wordle(msg: Message):
         if attempts < 4 or attempts > 6:
             return await msg.answer("❌ Количество попыток должно быть от 4 до 6.")
 
-    success, response = wordle.start_chat_game(
-        msg.chat.id, msg.from_user.id, length, attempts, difficulty
+    await send_wordle_game_board(
+        msg,
+        msg.from_user.id,
+        msg.chat.id,
+        length,
+        attempts,
+        difficulty,
     )
-    game_msg = await msg.answer(response)
-    if success:
-        wordle.set_game_message(msg.from_user.id, msg.chat.id, game_msg.message_id)
 
 # ==================== ОБРАБОТЧИК ВСЕХ ИГРОВЫХ CALLBACK'ОВ ====================
 
@@ -13070,16 +14995,15 @@ async def wordle_difficulty_handler(call: CallbackQuery):
         await call.answer("❌ Неизвестная сложность", show_alert=True)
         return
 
-    success, response = wordle.start_chat_game(
-        call.message.chat.id,
+    game_msg = await send_wordle_game_board(
+        call.message,
         call.from_user.id,
+        call.message.chat.id,
         DEFAULT_WORDLE_LENGTH,
         DEFAULT_WORDLE_ATTEMPTS,
         difficulty,
     )
-    game_msg = await call.message.answer(response)
-    if success:
-        wordle.set_game_message(call.from_user.id, call.message.chat.id, game_msg.message_id)
+    if game_msg:
         await call.message.delete()
     await call.answer()
 
@@ -14279,7 +16203,7 @@ async def poll_settings_callback(call: CallbackQuery):
     if not draft:
         return await call.answer("Срок настройки истёк. Создайте опрос заново.", show_alert=True)
     if (
-        call.from_user.id != draft['owner_id']
+        not callback_owner_matches(call, draft['owner_id'])
         or call.message.chat.id != draft['chat_id']
         or call.message.message_id != draft['menu_message_id']
     ):
@@ -18016,6 +19940,65 @@ async def track_join_and_enable_raid(chat_id: int) -> None:
         logger.error("Автоантирейд включён, но заморозить чат %s не удалось", chat_id)
 
 
+async def kick_new_member_during_raid(chat_id: int, member: User) -> bool:
+    reason = "Новый участник во время режима рейда"
+    if await bot_can(chat_id, 'can_restrict_members') is not True:
+        logger.error(
+            "Не удалось удалить нового участника %s из чата %s во время рейда: "
+            "у бота нет права ограничивать участников",
+            member.id, chat_id,
+        )
+        log_moderation(chat_id, None, member.id, 'kick_failed', reason)
+        await storage.save()
+        return False
+
+    try:
+        await bot.ban_chat_member(chat_id, member.id, revoke_messages=False)
+    except (TelegramAPIError, asyncio.TimeoutError) as exc:
+        logger.warning(
+            "Не удалось начать кик нового участника %s из чата %s во время рейда: %s",
+            member.id, chat_id, exc,
+        )
+        log_moderation(chat_id, None, member.id, 'kick_failed', f"{reason}: {exc}")
+        await storage.save()
+        return False
+
+    try:
+        await bot.unban_chat_member(chat_id, member.id, only_if_banned=True)
+    except (TelegramAPIError, asyncio.TimeoutError) as exc:
+        logger.exception(
+            "Кик нового участника %s из чата %s не завершён снятием временного бана",
+            member.id, chat_id,
+        )
+        bans_by_chat = storage.data.setdefault('banned_users', {}).setdefault(str(chat_id), [])
+        if not isinstance(bans_by_chat, list):
+            logger.error("Некорректный список банов в чате %s", chat_id)
+            bans_by_chat = []
+            storage.data['banned_users'][str(chat_id)] = bans_by_chat
+        bans_by_chat[:] = [
+            ban for ban in bans_by_chat
+            if not isinstance(ban, dict) or ban.get('user_id') != member.id
+        ]
+        bans_by_chat.append({
+            'user_id': member.id,
+            'banned_by': 'auto',
+            'reason': f"Кик не завершен: {reason}",
+            'date': time.time(),
+            'permanent': True,
+        })
+        storage.mark_dirty()
+        log_moderation(
+            chat_id, None, member.id, 'kick_failed',
+            f"{reason}; не удалось снять временный бан: {exc}",
+        )
+        await storage.save()
+        return False
+
+    log_moderation(chat_id, None, member.id, 'kick', reason)
+    await storage.save()
+    return True
+
+
 @router.message(F.new_chat_members)
 async def new_member_handler(msg: Message):
     """Приветствие новых участников"""
@@ -18037,7 +20020,10 @@ async def new_member_handler(msg: Message):
             except (TelegramAPIError, asyncio.TimeoutError) as exc:
                 logger.warning("Не удалось включить автоантирейд для чата %s: %s", msg.chat.id, exc)
             chat_settings = storage.get_chat_settings(msg.chat.id, use_cache=False)
-            if chat_settings.get('captcha_enabled') or chat_settings.get('raid_mode'):
+            if chat_settings.get('raid_mode'):
+                await kick_new_member_during_raid(msg.chat.id, new_member)
+                continue
+            if chat_settings.get('captcha_enabled'):
                 await start_member_captcha(msg.chat.id, new_member)
 
         if not welcome_settings.get('enabled', True):
@@ -18045,7 +20031,7 @@ async def new_member_handler(msg: Message):
         name = mention(msg.chat.id, new_member)
         text = welcome_settings.get('text')
         if text:
-            text = text.replace('{name}', name).replace('{имя}', name)
+            text = await _render_member_template(text, msg.chat, new_member)
         else:
             text = f"👋 Добро пожаловать, {name}!"
 
@@ -18083,7 +20069,7 @@ async def left_member_handler(msg: Message):
     name = mention(msg.chat.id, left_member)
     text = settings.get('farewell_text')
     if text:
-        text = text.replace('{name}', name).replace('{имя}', name)
+        text = await _render_member_template(text, msg.chat, left_member)
     else:
         text = f"👋 Пока, {name}! Будем ждать тебя снова."
 
